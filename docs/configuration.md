@@ -169,7 +169,7 @@ node watchdog.mjs --once [--dry-run] [--no-emergency]
 powershell -ExecutionPolicy Bypass -File hub-supervisor.ps1 [-DryRun]
 ```
 
-一轮做的事情：`supervisor.pause` 存在 → `paused`；确认 Orca 就绪（否则 `orca open --json` 异步启动它）；`watchdog.mjs` 未运行则隐藏启动（`watchdog.pause` 存在则跳过）；环境变量 `MAILBOX_DIRECT_SESSION_ID` 或 `MAILBOX_DIRECT_NATIVE_ID` 已设置时，`mailbox-direct.mjs` 未运行则隐藏启动；写一行 `tick_ok` 快照。**它从不直接启动中台。**
+一轮做的事情：`supervisor.pause` 存在 → `paused`；确认 Orca 已就绪（**不就绪只记 `wait_orca` 结束本轮，不主动启动 Orca**）；`watchdog.mjs` 未运行则隐藏启动（`watchdog.pause` 存在则跳过）；环境变量 `MAILBOX_DIRECT_SESSION_ID` 或 `MAILBOX_DIRECT_NATIVE_ID` 已设置时，`mailbox-direct.mjs` 未运行则隐藏启动；写一行 `tick_ok` 快照。**它从不直接启动中台。**
 
 - `supervisor.pause`：跳过本脚本的全部动作。
 - `supervisor.lock`：单实例锁（5 分钟未更新的锁视为陈旧）。

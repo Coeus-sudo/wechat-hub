@@ -6,7 +6,7 @@
 
 - **中台进程**：`wechat-hub.mjs`。必须运行在 **Orca 终端**里——只有 Orca 终端提供 `ORCA_TERMINAL_HANDLE`（`term_<uuid>`），入站分发才合法。
 - **看门狗**：`watchdog.mjs`。必须运行在 **Orca 之外**（后台进程），这样 Orca 重启时它还活着，Orca 一恢复就能把中台拉回来。
-- **supervisor**：`hub-supervisor.ps1`。每 180 秒检查并维护 Orca/看门狗（可选 mailbox-direct）。
+- **supervisor**：`hub-supervisor.ps1`。每 180 秒检查一次：Orca 就绪时维护看门狗（可选 mailbox-direct），Orca 不就绪就只记一条 `wait_orca` 等下一轮。它**从不启动 Orca，也不启动中台**——关掉 Orca，中台就随终端一起停。
 - **微信总机 bot**（可选）：运行在 Orca 里的 bot，负责对入站消息分流、撰写回复，并对 `wechat-ask.ps1` 的发信请求做裁定。
 - 前置：Node.js ≥ 22；Windows PowerShell 5.1；Orca 已安装且 `orca` CLI 可用（通常 `D:\Program Files\Orca\resources\bin\orca.exe`，可设 `ORCA_BIN`）。
 
@@ -98,14 +98,21 @@ powershell -ExecutionPolicy Bypass -File C:\wechat-hub\deploy\install-startup.ps
 ```
 
 它会在当前用户启动文件夹生成 `WeChatHubSupervisor.vbs`：登录后隐藏运行、每 180 秒调一次 `hub-supervisor.ps1`（脚本路径自动填成实际目录）。`hub-supervisor.ps1` 每轮：
-- 确保 Orca 就绪（未运行则异步 `orca open --json`）；
-- 确保 `watchdog.mjs` 在跑（无则隐藏启动）；
+- `supervisor.pause` 存在 → 记 `paused` 并结束本轮（什么都不做）；
+- 查 `orca status`：**Orca 未就绪就记 `wait_orca` 结束本轮**，不打开 Orca、也不碰看门狗；
+- Orca 就绪时才确保 `watchdog.mjs` 在跑（无则隐藏启动，`watchdog.pause` 存在则跳过）；
 - 如果设置了 `MAILBOX_DIRECT_SESSION_ID`/`MAILBOX_DIRECT_NATIVE_ID`，确保 `mailbox-direct.mjs` 在跑；
 - 绝不以任何方式直接启动中台（只由看门狗拉起）。
 
-> 需要开机自动恢复时，确保 Orca 也会随登录启动（Orca 自身设置或启动文件夹快捷方式）；supervisor 也会尝试 `orca open`。
+### 5.3 生命周期：中台跟着 Orca 起落
 
-### 5.3 验证守护链
+中台进程必须在 Orca 终端里跑（要 `ORCA_TERMINAL_HANDLE`），所以它和 Orca 是同生共死的：
+
+- **Orca 就绪 → 中台自动回来**：看门狗每 30 秒看一次，Orca 一恢复它就在 `orcaWorktree` 里用 `orca terminal create` 把中台拉回来，supervisor 顺手补齐看门狗 / mailbox-direct。
+- **Orca 关闭 → 中台随之停**：supervisor 不再主动拉起 Orca，关掉 Orca 就是真的关掉了（不会几分钟后又把 Orca 弹回来）；这段时间微信消息仍会进微信侧，但中台的**入站暂时收不进来**，出站队列在本地等恢复后自动补发。
+- **重启电脑后想自动恢复**：得让 **Orca 自己随登录启动**——用 Orca 自身设置里的开机 / 登录自启选项（若有），或在当前用户启动文件夹放一个 `orca.exe` 的快捷方式。只装 `install-startup.ps1` 不够：它只管拉起 supervisor，而 supervisor 只等 Orca。
+
+### 5.4 验证守护链
 
 ```powershell
 node C:\wechat-hub\watchdog.mjs --once --dry-run   # 应输出 {"action":"ok","pid":...}
@@ -127,6 +134,7 @@ Remove-Item C:\wechat-hub\supervisor.pause
 ```
 
 - 停中台：在 Orca 里关闭「微信中台」终端，或按 `hub-state.json.pid` 结束进程（先建 `watchdog.pause`）。
+- 彻底停掉整条链：先 `New-Item supervisor.pause`，再 `New-Item watchdog.pause`，最后关掉 Orca（supervisor 不会再把 Orca 拉回来）。恢复时删掉两个暂停文件并启动 Orca。
 - 重启中台：在 Orca 终端里手动 `node C:/wechat-hub/wechat-hub.mjs`，或删掉 `watchdog.pause` 后等看门狗 30 秒内拉起。
 - Orca 自己重启：看门狗不受影响；Orca 就绪后它下一轮会用 `orca terminal create` 把中台拉回机房。如果 Orca 重启时把旧终端也恢复了，旧标签页可能留下一个已退出的空壳（单实例守卫会拒绝第二份中台），可手动关闭。
 
@@ -155,7 +163,8 @@ node C:\wechat-hub\mailbox-direct.mjs --dry-run --once   # 只跑一轮，不真
 | 入站不回复 / 一直 `mode=baseline` | `node wechat-hub.mjs status` / `inbound-state.json` | 首次接管正在归档历史；触顶会 `blocked`（人工解除见 protocol.md §3.5） |
 | `mode=stopped` + `auth_invalid` | 账号可能被踢下线 | 重新扫码登录/更新账号文件后重启中台 |
 | 同一话题收到多条回复 | 检查总机 `DedupeKey`/`Ref` | 回复必须带 `-Ref inbound:<id>` 与固定 `DedupeKey`，30 分钟内同 key 会被合并 |
-| Orca 重启后中台未恢复 | `watchdog-log.jsonl` 是否有 `wait_orca_start`、`restarted` | 看门狗在等 Orca 就绪；Orca 起来后 30 秒内自动拉起；若 Orca 没开机自启，先打开 Orca |
+| 关掉 Orca 后中台也停了 | 预期行为（`supervisor-log.jsonl` 里是 `wait_orca`） | 中台只能活在 Orca 终端里，Orca 关就一起停；启动 Orca 后看门狗 30 秒内把中台拉回来 |
+| Orca 重启后中台未恢复 | `watchdog-log.jsonl` 是否有 `wait_orca_start`、`restarted` | 看门狗在等 Orca 就绪；Orca 起来后 30 秒内自动拉起；若 Orca 没开机自启，先打开 Orca（supervisor 不会替你打开） |
 
 ## 9. 卸载
 

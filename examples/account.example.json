@@ -1,0 +1,6 @@
+{
+  "baseUrl": "https://ilinkai.weixin.qq.com",
+  "userId": "REPLACE_WITH_YOUR_ACCOUNT_USER_ID",
+  "token": "REPLACE_WITH_YOUR_ILINK_TOKEN",
+  "typing_ticket": ""
+}

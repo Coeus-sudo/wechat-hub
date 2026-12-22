@@ -1,0 +1,30 @@
+{
+  "name": "wechat-hub",
+  "version": "0.1.0",
+  "description": "Local-first WeChat gateway for AI agents: outbound gate, inbound long-poll dispatcher, watchdog, and an optional human-in-the-loop switchboard bot.",
+  "type": "module",
+  "private": false,
+  "license": "MIT",
+  "author": "Coeus-sudo",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Coeus-sudo/wechat-hub.git"
+  },
+  "keywords": [
+    "wechat",
+    "gateway",
+    "ilink",
+    "agents",
+    "orca",
+    "automation",
+    "outbox"
+  ],
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node wechat-hub.mjs",
+    "status": "node wechat-hub.mjs status",
+    "test": "node tests/smoke.mjs"
+  }
+}

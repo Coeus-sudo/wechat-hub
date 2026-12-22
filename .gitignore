@@ -1,0 +1,29 @@
+# local config & secrets
+/hub.json
+/accounts/
+/vendor/
+/.env
+*.local.json
+
+# runtime data and state
+/data/
+/tmp/
+*.jsonl
+*.lock
+*.pause
+*.tmp
+*.part
+/hub-state.json
+/inbound-state.json
+/watchdog-state.json
+/watchdog.handle
+/mailbox-direct-state.json
+
+# backups and editor files
+*.bak-*
+*.bak
+node_modules/
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

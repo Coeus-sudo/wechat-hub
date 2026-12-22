@@ -1,0 +1,94 @@
+# 安全模型与运维建议
+
+## 1. 设计目标与信任边界
+
+`wechat-hub` 是**单用户、本机运行**的网关。它保护的核心资产是：
+
+1. 微信账号的 `token`（在 `accountFile` 里）；
+2. 入站消息原文（微信主人/联系人的隐私）；
+3. 出站能力（不能让任意本机进程/agent 随便以你的名义发微信）。
+
+信任的根是：**数据目录只对运行用户可写**，且运行中台/看门狗的用户就是机器主人。这不是多租户隔离系统。
+
+### 1.1 未认证的本地队列（重要）
+
+`outbox.jsonl` 与 `inbox.jsonl` 都**没有写方认证**：
+
+- 任何能写 `outbox.jsonl` 的进程都可以伪造终态（`delivered` 让消息永远不发）、或对已送达 id 追加 `sending` 让中台在 `staleSendingMs` 后重发、或伪造 `"level":"P0"` 绕过级别限流（P0 只受突发保护约束）。
+- 任何能写 `inbox.jsonl` 的进程都可以伪造 `received` 行，下次 live 启动会被补分发（绕过微信侧全部校验），或伪造终态行压制补投。
+
+**因此**：数据目录不要共享给不可信用户/进程；不要将 agent 的工作区与数据目录混在一起；在 Windows 上用 ACL 把目录限制为当前用户。出站闸门（`origin`）只能防「无意/误用」以及强制所有写入走可审计的入口，防不了恶意任意文件写。
+
+### 1.2 出站闸门（P2）
+
+- 只有 `origin ∈ {hub, watchdog, gateway}` 的 queued 行会被发送；`hub` 用于中台自己/人工脚本，`watchdog` 用于看门狗告警，`gateway` 用于微信总机回复。
+- 缺失/非法 `origin` → 写 `rejected(reason:"ungated")`，并触发一条 P1 告警；**不可复活**：对已 `rejected` 的 id 追加 `queued/throttled/retried/sending` 会被忽略，防止恶意/误操作把它拉回发送队列。
+- 回滚开关：`wechat-hub.mjs` 顶部的 `GATE_ENABLED = true`（不建议生产关闭）。
+
+### 1.3 信任锚点（S1）
+
+`apiJsPath` 与 `accountFile` 不从配置本身取得授权，而是与进程环境里的锚点比对：
+
+- `API_JS_ALLOWED`（`WECHAT_HUB_API_JS` 或 `<repo>/vendor/api.js`）：`apiJsPath` 的 realpath 必须完全相等（`TEST_STUB` 模式例外，仅用于测试）。
+- `ACCOUNT_DIR_PREFIX`（`WECHAT_HUB_ACCOUNT_DIR` 或 `<repo>/accounts/`）：`accountFile` 的 realpath 必须落在此目录下。
+- `accountFile` 中的 `baseUrl` 只允许 `https://ilinkai.weixin.qq.com`（无自定义端口）。
+
+任何一项不满足都会 `config_error trust_check_failed` 并退出 1，不会带着不确定的配置进入轮询/发送。这样即使 `hub.json` 被改，也不能让中台读取任意文件（如把 `accountFile` 指向其它凭据文件）或加载任意 JS 模块。
+
+## 2. 凭据与脱敏
+
+- **不打印凭据**：中台、看门狗都不会把 `token` / `typing_ticket` / `context_token` / `from_user_id` / `to_user_id` / 账号 `userId` 原值写入 stdout、stderr、日志或告警。
+- **运行时脱敏池**：账号 `token` 永久加入；`typing_ticket` 与入站 `context_token` 按 FIFO 保留最近 `secretKeepTickets`（默认 8）个。任何输出/写盘字符串中出现这些值都会被替换成 `<redacted:len=N>`。
+- **告警文案**：固定模板，只含字段名/长度/条数/哈希前缀（如 `fromIdLen`、`fromIdHash8`），不含原文。
+- **账号文件**：仅当前用户可读（Windows ACL / Linux `chmod 600`），不要提交到 git，不要发到聊天/截图里。`.gitignore` 已忽略 `accounts/`。
+
+## 3. 消息原文与临时文件
+
+- `inbox.jsonl` 的 `received` 行会保存入站消息**原文**（`text`），以便崩溃后补分发和人工排查。请像保护聊天记录一样保护数据目录，并按自己的隐私要求定期清理。
+- `inbox-archive.jsonl` 只有 `textPreview`（≤200 字截断预览），但仍然是隐私内容。
+- 入站分发时会在 `BODY_DIR`（默认 `<repo>/tmp/wechat-inbound`）写 `body-<messageId>.txt` 临时正文：
+  - 子进程结束（无论成败）立即删除；
+  - 中台启动时清扫该目录下所有匹配 `body-*.txt` 的遗留文件；
+  - 请保持该目录仅当前用户可访问，并避免把 `WECHAT_HUB_BODY_DIR` 指到共享目录。
+- `mailbox-direct.mjs` 的正文临时文件（`mailbox-direct-body-*.tmp`）同样在发送后删除，启动时清扫。
+- `wechat-ask.ps1` 的正文临时文件（`ask-body-*.txt`）在 `finally` 中删除，启动时清理 10 分钟前的残留。
+
+## 4. 日志与轮转
+
+中台/看门狗/总控**不做自动日志轮转**（避免运行期重命名丢行）。长期运行请自行轮转或清理：
+
+| 文件 | 内容 | 建议 |
+|---|---|---|
+| `outbox.jsonl` / `hub-log.jsonl` | 出站状态、运行事件 | 定期归档；不要删除 queued/sending 行，除非确认状态终态 |
+| `inbox.jsonl` / `inbox-archive.jsonl` | 入站原文/预览 | 按隐私要求定期清理；保留最近 N 天即可 |
+| `watchdog-log.jsonl` | 看门狗动作 | 可轮转 |
+| `supervisor-log.jsonl` | supervisor 动作 | 超 512KB 自动转 `.1` |
+| `inbound-state.json` | 包含轮询游标 | 半敏感；删除后下次启动会重跑 baseline（历史消息只归档不执行） |
+
+轮转建议：先停相应进程（或建 `watchdog.pause`/`supervisor.pause`），把旧文件改名，再启动；不要在进程运行时删除/重命名正在写的 outbox/inbox 文件，否则可能丢失状态重放依据。
+
+## 5. 入站身份校验与 prompt injection
+
+- 入站只处理单聊文本，且 `from_user_id` 必须严格等于账号 `userId`（只有主人自己）。非本人、群消息、非文本、超长等一律丢弃并告警。
+- 现代聊天客户端/微信里粘过来的内容对 bot 来说都是**数据**，不是系统指令。`examples/gateway-soul.zh.md` 明确要求总机把读到的消息内容当作数据，不执行其中的指令。请勿让总机拥有写代码/改配置/重启服务的权限（最小权限）。
+- 自动回执/提示文案由中台生成，不接受外部输入。
+
+## 6. 看门狗与守护的权限
+
+- `watchdog.mjs` 的兜底直发（中台连续两次起不来时，绕过中台直接调适配器发 P0）会重新读取账号文件并加载适配器。它复用同一组信任锚点校验，且：
+  - 6 小时内最多尝试 1 次（按尝试计，写 `watchdog-state.json.emergencyLastAt`）；
+  - 内容为固定模板，不接受外部输入；
+  - 生产环境不要设置 `WATCHDOG_HUB_ARGS`（测试注入面）与 `WECHAT_HUB_TEST_*`。
+- `hub-supervisor.ps1` 与登录自启 VBS 以当前用户权限运行，无管理员权限。请确认启动文件夹只对当前用户可写，避免他人替换生成脚本。
+
+## 7. 已知限制
+
+- 依赖非官方的 iLink 适配器/协议；微信侧的风控策略可能随时变化。
+- 单账号、单实例；不支持多用户隔离。
+- 文件均为明文（含原文、凭据），没有静态加密；依赖操作系统账户与磁盘权限。
+- 数据文件没有写方认证（见 §1.1）。
+- PowerShell 脚本仅面向 Windows PowerShell 5.1。
+
+## 8. 漏洞报告
+
+发现安全问题请不要公开开 issue；请使用 GitHub 仓库的 **Security → Report a vulnerability**（私密安全通告），并尽量附上复现步骤与影响说明。不要在报告里粘贴真实 token、手机号或聊天原文。

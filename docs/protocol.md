@@ -1,0 +1,189 @@
+# 协议与状态机
+
+## 1. `outbox.jsonl`（出站队列）
+
+append-only JSONL。每个 `id` 的最后一行代表当前状态（last-wins）。第一行由生产者写入，之后的状态行由中台追加。
+
+### 1.1 首行（生产者写入）
+
+```json
+{"id":"msg_20261219_144300_a1b2","level":"P1","project":"demo","ref":"","type":"",
+ "gateId":"selftest-1","dedupeKey":"demo:P1:selftest-1","title":"标题","body":"正文全文",
+ "origin":"hub","createdAt":"2026-12-19T14:43:00+08:00","state":"queued",
+ "clientId":"hub-20261219_144300_a1b2"}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `id` | 幂等标识；字符集 `[A-Za-z0-9_.:-]`，长度 ≤ `maxIdLen`（默认 64）。`wechat-send.ps1` 生成 `msg_<yyyyMMdd_HHmmss>_<4位随机hex>` |
+| `level` | `P0` / `P1` / `P2` |
+| `body` | 正文全文（唯一会发到微信的字段；`title` 不会发） |
+| `dedupeKey` | 去重键；窗口内同 key 只真正发一条，其余合并 |
+| `origin` | **闸门**：`hub` / `watchdog` / `gateway` 之一；缺失或其它值 → `rejected` |
+| `clientId` | 分段时每段派生 `<clientId>-p<n>` |
+| `ref` / `type` / `gateId` / `project` / `title` | 元数据，透传/审计用；hub 不把 `title` 发出去 |
+
+**重要**：`title` 不进入微信文本；想让手机上看到标题，请把标题写进 `body` 的第一行。
+
+### 1.2 状态行
+
+状态行必有 `id`、`state`、`at`。可能附带的字段：
+
+| 字段 | 出现于 | 含义 |
+|---|---|---|
+| `reason` | `failed` / `throttled` / `given_up` / `retried` / `rejected` | 机器可读原因 |
+| `attempt` / `part` | 分段相关状态 | 第几次尝试 / `i/N` 段 |
+| `clientId` | 分段相关状态 | 该段稳定客户端 id |
+| `ret`, `errcode`, `errmsg`, `httpStatus` | `failed` / `delivered` | 接口返回摘要（`errmsg` 已脱敏） |
+| `notBefore` | `throttled` | 何时可再试 |
+| `messageId` | `delivered` | 单段：该段 message_id；整条终态使用最后一个分段 |
+| `messageIds` | `delivered`（整条终态） | 全部分段的 message_id |
+| `dedupeCount` | 状态行 | 已合并的同类条数（决定 `(+N 条同类)` 后缀） |
+| `mergedInto` | `deduped` | 主消息 id |
+| `dryRun` | 状态行 | 是否 dry-run |
+
+### 1.3 状态机
+
+```
+queued ──(可发)──> sending ──(成功)──> delivered(messageId)
+   │                  │
+   │                  └─(失败)──> failed ──(未到 maxAttempts)──> throttled(reason="backoff") ──> retried ──> sending …
+   │                                          └─(到 maxAttempts)──> given_up
+   ├─(限流/节流/合并延迟未到点)──> throttled(reason="rate_limit"|"min_interval"|"burst"|"coalesce")
+   ├─(同 dedupeKey 窗口内已有主消息)──> deduped(mergedInto=<主消息 id>)
+   └─(origin 非法)──> rejected(reason="ungated")   [不可复活]
+```
+
+- **成功判定**：`ret` 缺省或 0 且 `errcode` 缺省或 0 且返回里有 `message_id` / `msg_id` / `svr_id` 之一。缺 message_id 记 `failed(no_message_id)`，不算 delivered。
+- **`errcode:-14`**（会话过期）：直接 `given_up`，不重试，并记 `auth_invalid`。
+- **分段**：每段单独判定；只有全部段都 `delivered`，整条才算终态 delivered（带 `messageIds`）。中间段成功写普通 `delivered` 行（带 `part:"i/N"`），重放时按 `part` 还原。
+- **`rejected` 不可复活**：一旦某 id 被写成 `rejected`，后续追加 `queued` / `throttled` / `retried` / `sending` 都会被忽略；只接受其它终态/审计行。
+- **`given_up`**：达到 `maxAttempts`、`errcode:-14`、正文超长、正文为空等。`given_up` 后同 id 不可重发（需要新 id）。
+- **stale sending**：启动时与运行期检查超过 `staleSendingMs` 的 `sending` 行，恢复为 `retried` 并重发（本进程正在发的不算）。
+
+### 1.4 限流、去重与合并
+
+- **级别配额**：`rateLimits[level]` / `rateLimitWindowMs`（默认 P0=0 不限、P1=6、P2=2）。`0` 表示不限。
+- **突发保护**：`burstWindowMs` 内所有级别最多 `burstMax` 次尝试（默认 120s / 15 次），对 P0 同样生效。
+- **最小间隔**：两次发送尝试至少间隔 `minSendIntervalMs`。
+- **合并延迟**：新消息先等 `coalesceMs`（默认 3s），让同 `dedupeKey` 的突发行到齐后再判定合并/发送。
+- **去重**：`dedupeWindowMs`（默认 30 分钟）内，同一 `dedupeKey` 的第二条起记 `deduped`；主消息发送（或已送达后到达的同类）末尾追加 ` (+N 条同类)`。
+- **退避**：失败后按 `backoffBaseMs × 2^(attempt-1)` 退避，封顶 `backoffMaxMs`；`throttled(notBefore, reason="backoff")` 到期后写 `retried` 再发。
+
+## 2. `hub-log.jsonl`
+
+必备键：`at`（本地时间带时区）、`event`、`id`（进程级事件为 `null`）。不含正文与凭据。
+
+主要事件：
+
+- 出站：`start` `stop` `bad_line` `dedupe_merged` `deduped` `throttled` `rate_limited` `sending` `delivered` `failed` `retried` `given_up` `window_closed` `auth_invalid` `dry_run_send` `recover` `config_error`
+- 入站：`inbound_disabled` `inbound_baseline_start` `inbound_baseline_reset` `inbound_baseline` `inbound_baseline_failed` `inbound_baseline_truncated` `inbound_baseline_archived_notified` `inbound_received` `inbound_poll` `inbound_poll_failed` `inbound_poll_watchdog` `inbound_dispatching` `inbound_dispatched` `inbound_dispatch_failed` `inbound_dispatch_unknown` `inbound_no_handle` `inbound_dispatch_no_bot` `inbound_dispatch_no_chat` `inbound_ack_armed` `inbound_ack_enqueued` `inbound_ack_skipped` `inbound_dropped` `inbound_backpressure` `inbound_backpressure_cleared` `inbound_body_swept` `inbound_loop_stopped` `inbound_auth_invalid` `inbound_state_reset` 等
+
+`bad_line.reason`：`json_parse` | `not_object` | `missing_id` | `bad_id` | `missing_state` | `size_exceeded`（带文件累计行号 `lineNo`，不记原始行）。
+
+`config_error.reason`：`read_failed` | `parse_failed` | `unknown_key` | `invalid_level` | `trust_check_failed` | `already_running` | `account_load_failed` | `api_module_load_failed` | `tick_error` | `daemon_fatal` 等。
+
+证据字段（只写日志，不写 outbox）：`textLen`、`dedupeSuffix`、`windowOk` / `windowReason`、`context` / `contextSource` / `ticketLen`、`dryRun`。
+
+## 3. 入站
+
+### 3.1 `inbox.jsonl`（执行队列）
+
+通用字段：`at` / `action` / `messageId` / `mode`。`action` 枚举：`received` / `dispatching` / `dispatched` / `dispatch_failed` / `dropped` / `duplicate` / `archived`。
+
+- `text`（原文）只出现在 `received` 行（live 路径）。`archived` 行只写 `textPreview`（≤200 字截断预览）；`dropped` 行不存原文。
+- 元数据：`clientId`、`createTimeMs`、`messageType`、`messageState`、`groupPresent`、`itemTypes[]`、`fromIdLen`、`fromIdHash8`、`toIdLen`、`toIdHash8`、`toEqSelf`、`textLen`、`contextTokenLen`、`reason`。
+- `dispatch` 对象（仅 `dispatching` / `dispatched` / `dispatch_failed`）：
+  `{to, chatId, startedAt, bodyFile?, timeoutMs, exitCode?, ms?, orcaMessageId?, timedOut?, stderrTailLen?}`。
+- `reason` 枚举：`no_message_id` | `bot_echo` | `state_not_final` | `group_message` | `from_mismatch` | `to_mismatch` | `non_text` | `no_items` | `text_too_long` | `duplicate` | `spawn_failed` | `orca_timeout` | `orca_nonzero` | `no_bot_name` | `no_chat_id` | `no_handle`，以及忽略原因如 `file_too_large` 等。
+- 校验顺序固定：`message id` → 非 bot 回显 → `message_state ∈ {0,2}` → 非群 → `from_user_id === 账号 userId` → `to_user_id`（默认仅观测，不建议开启）→ 有非空文本 → 长度 ≤ `maxInboundChars` → 幂等。
+- 幂等集合只收「消耗 id」的 action：`received` / `dispatching` / `dispatched` / `dispatch_failed` / `archived`；`dropped` 与 `duplicate` 不消耗 id。
+- **崩溃恢复**：启动时倒读 `inbox.jsonl` 尾部重建幂等集合；`received` 无终态 → 补分发；`dispatching` 无终态 → 记 `dispatch_unknown` + P0，**不自动重试**。
+- **信任边界**：`inbox.jsonl` 没有认证，任何能写这个目录的进程都能伪造 `received` 行（下次启动会被补分发）。只允许中台写。
+
+### 3.2 `inbox-archive.jsonl`
+
+只有 `action:"archived"`；`mode` 为 `baseline` 或 `live`（仅 `dispatchMode:"archive-only"` 时）。只带 `textPreview`，无 `text`；同一 `messageId` 只出现一次。
+
+### 3.3 `inbound-state.json`
+
+```json
+{
+  "version": 1,
+  "getUpdatesBuf": "<opaque cursor; do not print>",
+  "bufLen": 104, "bufUpdatedAt": "...",
+  "mode": "baseline | live | blocked | stopped | disabled",
+  "baselineAt": "...", "baselineRounds": 0, "baselineArchived": 0,
+  "lastPollAt": "...", "lastPollOkAt": "...", "lastMsgAt": "...",
+  "loopAliveAt": "...", "consecutiveFailures": 0,
+  "lastError": { "at": "...", "reason": "network", "failures": 1 },
+  "blockedReason": null
+}
+```
+
+- 启动判据命中 baseline 的 5 种情况：state 不存在 / 损坏 / `mode !== 'live'` / 距 `lastPollOkAt` 超过 `maxGapMs` / `forceBaseline:true`。
+- `mode:"blocked"` 是人工闸：跨重启保持；不 poll、不分发、不重跑 baseline。
+- `errcode:-14` → `mode:"stopped"`，出站不受影响，等待重新扫码/更新账号后重启。
+- `enabled:false` 时不写此文件（`status` 显示 `disabled`）。
+
+### 3.4 `hub-state.json`
+
+```json
+{
+  "handle": "term_<uuid>",
+  "pid": 1234,
+  "startedAt": "...",
+  "heartbeatAt": "...",
+  "lastError": null,
+  "inbound": {
+    "mode": "live", "loopAliveAt": "...", "lastPollAt": "...", "lastPollOkAt": "...",
+    "consecutiveFailures": 0, "pendingDispatch": 0, "bufLen": 104
+  }
+}
+```
+
+- `handle` 取自中台进程的 `ORCA_TERMINAL_HANDLE`（Orca 终端才有）。
+- watchdog 判定只看 `pid`、`heartbeatAt`、`inbound.mode`、`loopAliveAt`、`lastPollOkAt`：
+  - `process_gone`：pid 不在
+  - `heartbeat_stale`：心跳超过 3×`heartbeatIntervalMs`
+  - `inbound_stale`：`mode==='live'` 且 `loopAliveAt` 与 `lastPollOkAt` 同时超过 `max(135s, 3×pollTimeoutMs+30s)`（双老才算，避免退避/背压被误杀）
+
+### 3.5 入站模式与 baseline
+
+1. **baseline**：启动后先 drain 服务端积压，只写 `inbox-archive.jsonl`，不调用分发。累计 `maxBaselineRounds` 轮或 `maxBaselineMessages` 条触顶 → `blocked` + P0 告警。
+2. baseline 干净结束 → `live`。若期间有归档且 `dispatchMode==='live'` 且 `notifyArchivedOnBaseline:true`，入队一条 P1 通知（只有条数和时间范围）。
+3. **live**：新消息进 `inbox.jsonl` 并分发。
+4. `blocked` 人工解除步骤：确认 `inbox-archive.jsonl` 内容；停止中台；删除 `inbound-state.json`（或把 `mode` 改为 `live` 并保留有效游标）；重启中台（会重新走 baseline）。代码不会自动解除。
+5. `forceBaseline:true` 会让下次启动重跑 baseline（与 blocked 无关）。
+
+### 3.6 分发与回执
+
+- 分发命令：`orca orchestration send --to bot:<botName> --chat <chatId> --type question --subject "微信指令 / yyyy-MM-dd HH:mm" --body-file <tmp> --from <handle> --json`。
+- 前置检查：`STATE.handle` 必须匹配 `^term_[0-9a-fA-F-]{36}$`；`dispatch.botName` 非空；`dispatch.chatId` 必须是 GUID。否则写 `dispatch_failed`（`no_handle` / `no_bot_name` / `no_chat_id`）+ 对应 P0 告警。
+- 正文临时文件名为 `body-<safeMid>.txt`，写入 `BODY_DIR`，子进程结束后无论成败都删除；主循环启动时清扫全部遗留。
+- 分发成功（子进程 exit 0）后启动 `ackDelayMs` 计时器。到期时如果 `outbox.jsonl` 里还没有 `ref="inbound:<messageId>"` 且状态不是 `rejected/given_up` 的有效行，就入队 P1 自动回执「收到，正在处理，稍后回你。」。计时器/限流状态在内存中，重启清零。
+- 总机回复必须带同一个 `-Ref "inbound:<messageId>"`；否则中台认为还没回复，会再补发自动回执。`DedupeKey` 建议固定 `wechat-inbound-reply:<messageId>`（30 分钟去重窗内，同 key 的第二条被合并）。
+- 入站 `context_token` 只放内存（不落盘）：发送时优先使用，8 分钟（`contextTtlMs`）后或失败后回退 `typing_ticket`/裸发。
+
+### 3.7 失败模式速查
+
+| 情况 | 行为 |
+|---|---|
+| 网络错误/超时/服务端 `ret!==0` | 退避重试（2s,2s,30s…）；每累计 10 次失败触发一次 `poll_fail` P1（30 分钟去重后手机约每 30 分钟最多看到一条）；累计 >5 分钟追加 `poll_fail_long` |
+| `errcode:-14` | 入站 `mode:"stopped"` + P0 `auth_invalid`（每进程一次） |
+| 轮询卡死（`getUpdates` 不返回） | 外层 `2×timeoutMs+10s` abort → 记 `inbound_poll_watchdog` + 失败退避 |
+| 队列满（`pendingDispatch >= maxPendingDispatch`） | 停 poll（背压），消息留服务端，不丢 |
+| 入站主循环崩溃 | `inbound_loop_stopped` + P0 `loop_crashed`（进程仍活，出站正常） |
+| 分发失败/超时/非零退出 | `dispatch_failed` + P0；不自动重试（避免重复执行） |
+| `dispatching` 无终态（进程中途死） | 重启后 `inbound_dispatch_unknown` + P0；不自动重试 |
+| 非文本 / 群消息 / 非本人 / 超长 | 丢弃；按类型聚合告警（P0/P1/P2，带冷却） |
+| baseline 阶段失败 | 不退出、退避重试；累计 10 次 P0 `baseline_stalled` |
+| `--dry-run` | 不 poll、不 spawn，只记 `inbound_disabled reason=dry_run`（测试桩模式除外） |
+
+### 3.8 告警去重口径
+
+中台侧 `alertOnce` 的内存冷却（重启清零）+ 出站 30 分钟 `dedupeKey` 去重两层叠加：
+
+- 逐消息告警（`dedupeKey` 含 `messageId`）：`dispatch_failed:<mid>` / `dispatch_unknown:<mid>` / `no_handle:<mid>` / `no_bot:<mid>` / `no_chat:<mid>` / `body_write_failed:<mid>`，每次入队不过中台冷却；但 30 分钟窗口内同 key 的第 2 条起合并为 `deduped`（手机上只会看到第一条）。
+- 聚合告警：`from_mismatch` / `to_mismatch` / `group_message` / `non_text` / `text_too_long` 按配置的冷却时间；`poll_fail` / `baseline_*` 由触发条件限流。
+- 要看真实发生次数请看 `hub-log.jsonl` 与 `inbound-state.json.lastError.failures`，不要看手机收到的条数。

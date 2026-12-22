@@ -1,10 +1,13 @@
-# hub-supervisor.ps1 -- keep the WeChat hub stack alive across Orca app restarts.
+# hub-supervisor.ps1 -- keep the WeChat hub stack alive while Orca is up.
 #
 # Contract (do not break):
 #   * watchdog.mjs owns the hub. Only IT starts wechat-hub.mjs, through `orca terminal create`,
 #     because only an Orca terminal provides ORCA_TERMINAL_HANDLE (needed for dispatch --from).
 #   * this supervisor never starts the hub directly.
-#   * it only ensures: Orca is ready + watchdog.mjs runs (+ optional mailbox-direct.mjs).
+#   * this supervisor never starts Orca either: the hub lives in an Orca terminal, so when Orca is
+#     closed the hub is meant to be down with it. Orca has to start by itself (at logon; see
+#     docs/deployment-orca-windows.md). Closing Orca must really close it, not bounce back.
+#   * while Orca is ready it only ensures: watchdog.mjs runs (+ optional mailbox-direct.mjs).
 #   * Optional mailbox-direct.mjs is started only when MAILBOX_DIRECT_SESSION_ID or
 #     MAILBOX_DIRECT_NATIVE_ID is set in the environment.
 #
@@ -75,12 +78,12 @@ function Invoke-Tick {
   $node = Find-Node
   if (-not $orca -or -not $node) { Write-Log @{ event = 'tool_missing'; orca = "$orca"; node = "$node" }; return 3 }
 
-  # ---- 1) Orca must be running and ready ----
+  # ---- 1) follow Orca's lifecycle: never start it ----
+  # The hub needs an Orca terminal handle, so it is supposed to be down while Orca is down.
+  # Orca is expected to start at logon; this tick only waits for it (same idea as the
+  # watchdog's wait_orca: no alarm, no retry, next tick looks again).
   if (-not (Test-OrcaReady $orca)) {
-    if ($DryRun) { Write-Log @{ event = 'would_open_orca'; orca = $orca }; return 0 }
-    Write-Log @{ event = 'orca_not_ready'; action = 'open'; orca = $orca }
-    # `orca open` waits for the runtime; start it detached so this tick does not block.
-    Start-Process -FilePath $orca -ArgumentList @('open', '--json') -WindowStyle Hidden | Out-Null
+    Write-Log @{ event = 'wait_orca'; orca = $orca }
     return 0
   }
 

@@ -13,7 +13,7 @@
 - **入站长轮询**：`getUpdates` 游标持久化、首次接管/停机后的 **baseline 只归档不执行**、九项身份校验、崩溃恢复、回执 `context_token → typing_ticket → 裸发`。
 - **慢回复自动回执**：转交后 20 秒内没有收到回复，中台自动补一句「收到，正在处理，稍后回你。」（带 5 分钟限流）。
 - **人机分流（可选）**：一个名为「微信总机」的 bot，按规则决定自己答、转交别的 bot、还是只回一句；`wechat-ask.ps1` 让其他会话把「想发到主人手机的话」交给总机裁定，而不是绕过闸门直发。
-- **守护**：`watchdog.mjs` 监控中台心跳并自动拉起（Orca 重启后也能恢复）；`hub-supervisor.ps1` 在 Windows 登录后后台守护 Orca 与看门狗；支持 `watchdog.pause` / `supervisor.pause` 安全维护。
+- **守护**：`watchdog.mjs` 监控中台心跳并自动拉起（Orca 重启后也能恢复）；`hub-supervisor.ps1` 在 Windows 登录后守护看门狗（只在 Orca 已就绪时补进程，**从不主动拉起 Orca**，所以关掉 Orca 就真的关了）；支持 `watchdog.pause` / `supervisor.pause` 安全维护。
 - **隐私默认值**：日志/状态里不落 token、typing_ticket、context_token、from_user_id 等原值；正文临时文件启动清扫；所有告警文案只含字段名/长度/条数。
 - **零 npm 依赖**：中台核心、看门狗、执行脚本都只用 Node 内置模块和 Windows PowerShell 5.1。
 
@@ -141,7 +141,8 @@ powershell -ExecutionPolicy Bypass -File .\deploy\install-startup.ps1
 ```
 
 - `watchdog.mjs`：每 30 秒检查 `hub-state.json`；进程消失/心跳停滞/入站循环僵死 → 通过 `orca terminal create` 拉起中台；连续两次失败走兜底直发（6 小时最多 1 条）。Orca 没在跑时只等（`wait_orca`），不误告警。
-- `hub-supervisor.ps1`：登录后每 180 秒跑一次；保证 Orca 已就绪、`watchdog.mjs` 在跑（以及可选启动 `mailbox-direct.mjs`）。它**从不直接启动中台**——中台只由看门狗经 `orca terminal create` 启动（这样才有终端句柄）。
+- `hub-supervisor.ps1`：登录后每 180 秒跑一次；Orca 未就绪时只记一条 `wait_orca` 等下一轮（它**不打开 Orca**）；Orca 就绪时保证 `watchdog.mjs` 在跑（以及可选启动 `mailbox-direct.mjs`）。它**从不直接启动中台**——中台只由看门狗经 `orca terminal create` 启动（这样才有终端句柄）。
+- 中台跟着 Orca 的命走：需要开机/登录自动恢复时，把 **Orca 自己**配成登录自启（Orca 没起来，看门狗只会等）；想长期停掉中台就先建 `supervisor.pause` + `watchdog.pause` 再关 Orca。
 - 维护前先建暂停文件：`watchdog.pause` / `supervisor.pause`，改完删除。
 - 操作与排障详见 [docs/deployment-orca-windows.md](docs/deployment-orca-windows.md)。
 

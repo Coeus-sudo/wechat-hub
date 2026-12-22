@@ -51,7 +51,7 @@ producers ── append ──> outbox.jsonl ── consume ──> wechat-hub.m
 Windows 登录
   └─ Startup/WeChatHubSupervisor.vbs （用户启动文件夹，隐藏，每 180s）
         └─ hub-supervisor.ps1  （单实例锁 supervisor.lock）
-              ├─ 确保 Orca 就绪（不在则 orca open）
+              ├─ 确认 Orca 已就绪（不就绪只记 wait_orca 结束本轮，不启动 Orca）
               ├─ 确保 watchdog.mjs 在跑（无则隐藏启动）
               └─ 可选：确保 mailbox-direct.mjs 在跑（配置了 MAILBOX_DIRECT_* 才启用）
 
@@ -62,7 +62,7 @@ watchdog.mjs （每 30s 一轮，独立于 Orca）
   └─ Orca 未运行/未就绪 → wait_orca（不告警、不重试，等 Orca 回来）
 ```
 
-为什么中台不直接由 supervisor 启动？因为只有 `orca terminal create` 创建的终端才带 `ORCA_TERMINAL_HANDLE`，入站分发需要它。看门狗是唯一可以拉起中台的组件；supervisor 只保证看门狗活着、Orca 活着。
+为什么中台不直接由 supervisor 启动？因为只有 `orca terminal create` 创建的终端才带 `ORCA_TERMINAL_HANDLE`，入站分发需要它。看门狗是唯一可以拉起中台的组件；supervisor 只保证看门狗活着，不碰 Orca 的生命周期（Orca 关闭时中台随终端一起停）。
 
 `watchdog.pause` 存在时看门狗什么也不做；`supervisor.pause` 存在时 supervisor 的一轮直接返回 `paused`。
 

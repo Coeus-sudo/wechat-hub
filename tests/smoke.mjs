@@ -14,6 +14,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const HUB = path.join(ROOT, 'wechat-hub.mjs');
 const WATCHDOG = path.join(ROOT, 'watchdog.mjs');
 const EXAMPLE = path.join(ROOT, 'examples', 'hub.example.json');
+const EXAMPLE_SOUL = path.join(ROOT, 'examples', 'gateway-soul.zh.md');
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'wechat-hub-test-'));
 const IS_WIN = process.platform === 'win32';
 
@@ -236,21 +237,75 @@ try {
     ], { encoding: 'utf8', timeout: 20000, env: { ...process.env, ORCA_BIN: 'nonexistent-orca' } });
     check(askBad.status === 2, 'wechat-ask.ps1 fails closed when gatewayChatId is missing', `exit=${askBad.status}`);
 
+    // The expected bot name is read from the example SOUL, an independent source: the script
+    // under test reads it from hub.json, so a wrong bot name in that config cannot satisfy the
+    // assertions below (the earlier version read the expectation back from the same config).
+    const expectedBot = String((fs.readFileSync(EXAMPLE_SOUL, 'utf8').split(/\r?\n/)[0].match(/^#\s*(.+?)\s*$/) || [])[1] || '');
+
+    // Fake Orca: records the argv it was called with, then prints the JSON the script expects.
+    const argvFile = path.join(askFakeDir, 'fake-orca-argv.json');
+    const fakeOrcaJs = path.join(askFakeDir, 'fake-orca.mjs');
+    writeFileEnsured(fakeOrcaJs, [
+      "import fs from 'node:fs';",
+      'fs.writeFileSync(process.env.FAKE_ORCA_ARGV_FILE, JSON.stringify(process.argv.slice(2)));',
+      `process.stdout.write('{"ok":true,"result":{"messageId":"msg_test"}}\\n');`,
+      '',
+    ].join('\n'));
     const fakeOrca = path.join(askFakeDir, 'fake-orca.cmd');
-    writeFileEnsured(fakeOrca, '@echo off\r\necho {"ok":true,"result":{"messageId":"msg_test"}}\r\nexit /b 0\r\n');
-    const askOk = spawnSync('powershell.exe', [
-      '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(ROOT, 'wechat-ask.ps1'),
-      '-Text', 'hello', '-Why', 'smoke', '-Config', ctx.cfgPath,
-    ], { encoding: 'utf8', timeout: 20000, env: { ...process.env, ORCA_BIN: fakeOrca, WECHAT_ASK_TMP: askFakeDir } });
-    // The child writes UTF-8 when its stdout is redirected (see wechat-ask.ps1), so the
-    // asserted bot name must be the configured one, not a hardcoded literal.
-    const gatewayBot = String(ctx.cfg.inbound.dispatch.botName || '');
-    check(askOk.status === 0 && gatewayBot !== '' && (askOk.stdout || '').includes(`asked to=bot:${gatewayBot}`), 'wechat-ask.ps1 asks the gateway chat via Orca', `exit=${askOk.status} out=${(askOk.stdout || '').slice(0, 160)} err=${(askOk.stderr || '').slice(0, 160)}`);
+    writeFileEnsured(fakeOrca, `@echo off\r\n"${process.execPath}" "${fakeOrcaJs}" %*\r\n`);
+    function runAsk(cfgPath) {
+      try { fs.rmSync(argvFile, { force: true }); } catch { /* ignore */ }
+      const r = spawnSync('powershell.exe', [
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(ROOT, 'wechat-ask.ps1'),
+        '-Text', 'hello', '-Why', 'smoke', '-Config', cfgPath,
+      ], {
+        encoding: 'utf8', timeout: 20000,
+        env: { ...process.env, ORCA_BIN: fakeOrca, WECHAT_ASK_TMP: askFakeDir, FAKE_ORCA_ARGV_FILE: argvFile },
+      });
+      let argv = null;
+      try { argv = JSON.parse(fs.readFileSync(argvFile, 'utf8')); } catch { /* ignore */ }
+      return { r, argv };
+    }
+    const argValue = (argv, flag) => {
+      const i = Array.isArray(argv) ? argv.indexOf(flag) : -1;
+      return i >= 0 && i + 1 < argv.length ? argv[i + 1] : null;
+    };
+
+    const askOk = runAsk(ctx.cfgPath);
+    check(
+      askOk.r.status === 0 && expectedBot !== '' && (askOk.r.stdout || '').includes(`asked to=bot:${expectedBot}`),
+      'wechat-ask.ps1 asks the gateway chat via Orca',
+      `expected bot=${expectedBot || '(none)'} exit=${askOk.r.status} out=${(askOk.r.stdout || '').slice(0, 160)} err=${(askOk.r.stderr || '').slice(0, 160)}`,
+    );
+    check(
+      argValue(askOk.argv, '--to') === `bot:${expectedBot}` && argValue(askOk.argv, '--type') === 'question' && argValue(askOk.argv, '--chat') === ctx.cfg.gatewayChatId,
+      'wechat-ask.ps1 passes --to / --type / --chat to Orca',
+      `argv=${JSON.stringify(askOk.argv)}`,
+    );
+
+    // Negative guard: with a different bot name in hub.json the script must address THAT bot, so
+    // the assertion above really is sensitive to the configured name instead of echoing it back.
+    const otherCfg = JSON.parse(JSON.stringify(ctx.cfg));
+    otherCfg.inbound.dispatch.botName = 'QA_OTHER_BOT';
+    const otherCfgPath = path.join(askFakeDir, 'hub-other.json');
+    writeFileEnsured(otherCfgPath, JSON.stringify(otherCfg, null, 2) + '\n');
+    const askOther = runAsk(otherCfgPath);
+    check(
+      askOther.r.status === 0 && argValue(askOther.argv, '--to') === 'bot:QA_OTHER_BOT'
+        && !String(askOther.r.stdout || '').includes(`asked to=bot:${expectedBot}`),
+      'wechat-ask.ps1 sends to the configured bot, not a fixed one',
+      `argv=${JSON.stringify(askOther.argv)} out=${(askOther.r.stdout || '').slice(0, 160)}`,
+    );
   } else {
     console.log('SKIP  Windows-only PowerShell checks');
   }
 
-  // 7) deploy/install-startup.ps1 generates a launcher into a temp startup dir (Windows only)
+  // 7) the example config and the example SOUL must name the same gateway bot, otherwise a
+  // deployer copying the examples sends to a bot that does not exist.
+  const soulBot = String((fs.readFileSync(EXAMPLE_SOUL, 'utf8').split(/\r?\n/)[0].match(/^#\s*(.+?)\s*$/) || [])[1] || '');
+  check(soulBot !== '' && ctx.cfg.inbound.dispatch.botName === soulBot, 'example config and example SOUL name the same gateway bot', `config=${ctx.cfg.inbound.dispatch.botName} soul=${soulBot || '(none)'}`);
+
+  // 8) deploy/install-startup.ps1 generates a launcher into a temp startup dir (Windows only)
   if (IS_WIN) {
     const startDir = path.join(TMP, 'startup');
     const inst = spawnSync('powershell.exe', [

@@ -22,6 +22,14 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# 输出编码：stdout 被重定向时（测试 / agent 捕获输出）按 UTF-8 写出。
+# 不设时 PS 5.1 用当前控制台代码页（如 936）编码，中文 bot 名到父进程里就是乱码。
+# 只在重定向时改，不改变用户交互式窗口的输出代码页。
+if ([Console]::IsOutputRedirected) {
+  # 设不了（无控制台 / 句柄无效）也不影响发信，故失败就跳过
+  try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
+}
+
 function Fail-Param([string]$msg) {
   [Console]::Error.WriteLine("wechat-ask: $msg")
   exit 2

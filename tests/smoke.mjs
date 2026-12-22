@@ -242,7 +242,10 @@ try {
       '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(ROOT, 'wechat-ask.ps1'),
       '-Text', 'hello', '-Why', 'smoke', '-Config', ctx.cfgPath,
     ], { encoding: 'utf8', timeout: 20000, env: { ...process.env, ORCA_BIN: fakeOrca, WECHAT_ASK_TMP: askFakeDir } });
-    check(askOk.status === 0 && (askOk.stdout || '').includes('asked to=bot:微信总机'), 'wechat-ask.ps1 asks the gateway chat via Orca', `exit=${askOk.status} out=${(askOk.stdout || '').slice(0, 160)} err=${(askOk.stderr || '').slice(0, 160)}`);
+    // The child writes UTF-8 when its stdout is redirected (see wechat-ask.ps1), so the
+    // asserted bot name must be the configured one, not a hardcoded literal.
+    const gatewayBot = String(ctx.cfg.inbound.dispatch.botName || '');
+    check(askOk.status === 0 && gatewayBot !== '' && (askOk.stdout || '').includes(`asked to=bot:${gatewayBot}`), 'wechat-ask.ps1 asks the gateway chat via Orca', `exit=${askOk.status} out=${(askOk.stdout || '').slice(0, 160)} err=${(askOk.stderr || '').slice(0, 160)}`);
   } else {
     console.log('SKIP  Windows-only PowerShell checks');
   }

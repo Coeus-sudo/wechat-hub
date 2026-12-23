@@ -115,7 +115,7 @@
 | `commands.<n>.aliases` | `[]` | 别名（不区分大小写，最多 8 个） |
 | `commands.<n>.level` | 表内默认（发 P1 / 状态 P2 / 发图 P1 / 提醒 P1） | `P0`/`P1`/`P2`，决定回复/提醒的优先级 |
 | `commands.<n>.maxChars` | `20000`（发图 512） | 参数长度上限，超过按解析失败处理（夹到 `20000`） |
-| `media.allowDirs` | `[]` | **出站发送白名单**（realpath 前缀匹配）；空 = 媒体发送关闭（fail-closed）。**只认绝对路径**：相对路径会按进程 cwd 解析（等于绕过白名单语义），加载时告警并丢弃该条 |
+| `media.allowDirs` | `[]` | **出站发送白名单**（realpath 前缀匹配）；空 = 媒体发送关闭（fail-closed）。条目只认**盘符绝对路径**（`C:\...` / `C:/...`；POSIX 平台按 `/abs` 处理）：UNC/`//host/share`/`\\?\` 等双斜杠前缀、含 `..` 段、相对路径、以及 drive-less 根路径（`/abc`，在 Windows 上会随当前盘/cwd 变化）**一律 `invalid_value` 告警并丢弃该条**——写错一条只会失去那一条，不影响其它条目，也不会把白名单放宽 |
 | `media.maxBytes` | `10485760` | 出站单图上限 |
 | `media.allowedExt` | `.jpg .jpeg .png .gif .webp .bmp` | **入站与出站共用的扩展名白名单**：既决定能发什么，也决定收到的图片能落盘什么（不在列表里的入站图片 → `download_failed(media_bad_ext)`，文件被删） |
 | `media`（单条条数） | 固定 `1` | **不是配置项**：MVP 只发单图，`media` 数组长度 > 1 一律整行 `given_up(media_too_many)`（不会静默只发第一张） |

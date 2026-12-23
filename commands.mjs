@@ -142,19 +142,22 @@ export function loadCommands(file, onWarn) {
       }
       if (src.aliases !== undefined) {
         if (Array.isArray(src.aliases)) {
-          // L-d + R2：别名不能撞 canonical 命令名，也不能与**其它命令已占用**的别名重复
-          //（跨命令收集；命令按 COMMAND_NAMES 顺序处理，先到先得）。冲突的告警丢弃该条。
-          dst.aliases = src.aliases
+          // L-d + R2：别名不能撞 canonical 命令名，也不能与**其它命令已占用**的别名重复。
+          // 跨命令收集 usedAliases，先到先得；遍历顺序是**配置文件里 commands 对象的键顺序**
+          //（Object.keys，即配置书写顺序），不是 COMMAND_NAMES 的顺序。
+          // M2：先截断到 8 条再判冲突/占位——否则第 9+ 个被最终丢弃的别名也会占位，挤掉后面的命令。
+          const picked = src.aliases
             .filter((a) => typeof a === 'string' && a.trim())
             .map((a) => a.trim())
+            .slice(0, 8);
+          dst.aliases = picked
             .filter((a) => {
               const low = a.toLowerCase();
               const clash = CANONICAL_LOWER.has(low) || usedAliases.has(low);
               if (!clash) { usedAliases.add(low); return true; }
               warn('invalid_value', `${name}.aliases`);
               return false;
-            })
-            .slice(0, 8);
+            });
         } else warn('invalid_value', `${name}.aliases`);
       }
       if (src.level !== undefined) {
@@ -186,7 +189,11 @@ export function loadCommands(file, onWarn) {
         .map((d) => String(d).trim())
         .filter((d) => {
           if (!d) return false;
-          const bad = /^[\\/]{2}/.test(d) || d.split(/[\\/]+/).includes('..') || !path.isAbsolute(d);
+          //   M3：必须是「盘符绝对路径」（`C:\...` / `C:/...`）。Windows 上 `path.isAbsolute('/abc')` 为真，
+          //       但那是**当前盘根**下的 drive-less 路径，会随 cwd 变化 → 按不安全处理（POSIX 平台仍接受 /abs）。
+          const driveAbs = /^[A-Za-z]:[\\/]/.test(d);
+          const posixAbs = process.platform !== 'win32' && path.isAbsolute(d);
+          const bad = /^[\\/]{2}/.test(d) || d.split(/[\\/]+/).includes('..') || !(driveAbs || posixAbs);
           if (!bad) return true;
           warn('invalid_value', 'media.allowDirs');
           return false;

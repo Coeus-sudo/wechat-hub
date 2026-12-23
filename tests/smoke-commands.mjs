@@ -130,9 +130,12 @@ try {
           发: { enabled: true, aliases: ['send', 'status'] },
           状态: { enabled: true, level: 'P9', aliases: ['status', '发'] },
           foo: { enabled: true },
+          // M2：第 9+ 个别名被截断丢掉后，不应该再占用 usedAliases（否则会挤掉后面的命令）
+          发图: { enabled: true, aliases: ['i1', 'i2', 'i3', 'i4', 'i5', 'i6', 'i7', 'i8', 'x9'] },
+          提醒: { enabled: true, aliases: ['x9'] },
         },
         media: {
-          allowDirs: [tmp, 'relative-dir', '//host/share', '\\\\host\\share', `${tmp}/../escape`],
+          allowDirs: [tmp, 'relative-dir', '//host/share', '\\\\host\\share', `${tmp}/../escape`, '/abc', '\\abc', 'C:\\dir', 'D:/dir'],
           maxBytes: 2048,
           allowedExt: ['jpg'],
           maxItemsPerMessage: 2,
@@ -149,10 +152,11 @@ try {
       check(conf.commands['状态'].level === 'P2', 'loadCommands: invalid level falls back to the table default', conf.commands['状态'].level);
       check(conf.media && conf.media.allowedExt[0] === '.jpg' && conf.media.maxBytes === 2048,
         'loadCommands: media policy keys normalised', JSON.stringify(conf.media));
-      // L-b + R1 + R3：相对路径 / UNC / 双斜杠 / 含 .. 的条目全部告警丢弃，只留合法绝对路径
-      check(JSON.stringify(conf.media.allowDirs) === JSON.stringify([tmp])
-        && warns.filter((w) => w === 'invalid_value:media.allowDirs').length === 4,
-        'loadCommands: relative / UNC / ../ allowDirs entries are warned and dropped',
+      // L-b + R1 + R3 + M3：相对路径 / UNC / 双斜杠 / 含 .. / drive-less 根路径（/abc、\abc）全部告警丢弃，
+      // 只留「盘符绝对路径」（C:\dir、D:/dir 通过）
+      check(JSON.stringify(conf.media.allowDirs) === JSON.stringify([tmp, 'C:\\dir', 'D:/dir'])
+        && warns.filter((w) => w === 'invalid_value:media.allowDirs').length === 6,
+        'loadCommands: relative / UNC / ../ / drive-less allowDirs entries are warned and dropped',
         JSON.stringify({ allowDirs: conf.media.allowDirs, warns: warns.filter((w) => w.startsWith('invalid_value:media')) }));
       // R4：告警 detail 只有键名，不回显配置里的值原文
       check(warns.every((w) => !w.includes('relative-dir') && !w.includes('host')),
@@ -169,6 +173,11 @@ try {
         && warns.filter((w) => w === 'invalid_value:状态.aliases').length === 2,
         'loadCommands: aliases colliding with a canonical name or another command are dropped',
         JSON.stringify({ 发: conf.commands['发'].aliases, 状态: conf.commands['状态'].aliases }));
+      // M2：先截断（≤8）再注册——发图的第 9 个别名 'x9' 不占位，提醒的 'x9' 因而保留
+      check(JSON.stringify(conf.commands['发图'].aliases) === JSON.stringify(['i1', 'i2', 'i3', 'i4', 'i5', 'i6', 'i7', 'i8'])
+        && JSON.stringify(conf.commands['提醒'].aliases) === JSON.stringify(['x9']),
+        'loadCommands: aliases beyond the 8th are truncated before they can occupy the name',
+        JSON.stringify({ 发图: conf.commands['发图'].aliases, 提醒: conf.commands['提醒'].aliases }));
       check(conf.acl.denyWhenBusy === false, 'loadCommands: acl.denyWhenBusy honoured');
 
       const ok = parseCommand('/发 你好世界', conf);

@@ -221,3 +221,140 @@ export async function attemptSendMedia({ api, m, acct, cfg, judge, onAttempt }) 
     ...sendAudit,
   };
 }
+
+// ============================================================================
+// 入站媒体（WP2）：下载 + 落盘校验 + 目录清理。
+// 契约见 docs/protocol.md §3.9、docs/security.md §6。
+// 铁律：返回/记录的永远是 basename + bytes + kind，绝不让完整路径进 inbox/日志。
+// ============================================================================
+
+// 入站落盘根目录（<media.dir>/inbound）。下载目录只允许这一个（§2.1 的路径校验族）。
+export function inboundDirOf(cfg) {
+  const base = String((cfg && cfg.media && cfg.media.dir) || '').trim();
+  return base ? path.join(base, 'inbound') : '';
+}
+
+// 与 dispatchToBot 的 bodyFile 同款文件名词法：只留 [A-Za-z0-9_-]，截 64
+export function safeMediaStem(messageId) {
+  const s = String(messageId || '').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64);
+  return s || 'noid';
+}
+
+function inboundExts(mcfg) {
+  const exts = Array.isArray(mcfg && mcfg.allowedExt) && mcfg.allowedExt.length
+    ? mcfg.allowedExt.map((e) => String(e).toLowerCase())
+    : DEFAULT_ALLOWED_EXT;
+  return exts;
+}
+
+// 下载一条入站媒体项（MVP 只有图片）。
+// 返回 { ok:true, path, mime, bytes, kind, name, ext } 或 { ok:false, reason, kind, name?, bytes? }；
+// reason ∈ media_unsupported | media_download_failed | media_path_escape | media_too_large | media_bad_ext。
+// 越界/超限/坏扩展名的落盘文件会被删掉（只删 realpath 在 inbound 目录里的、我们自己写下的文件）。
+export async function downloadInboundMedia({ api, item, messageId, cfg, acct }) {
+  const mcfg = (cfg && cfg.media) || {};
+  const kind = 'image';
+  if (!item || typeof item !== 'object') return { ok: false, reason: 'media_download_failed', kind };
+  if (!api || typeof api.downloadMedia !== 'function') return { ok: false, reason: 'media_unsupported', kind };
+  const dir = inboundDirOf(cfg);
+  if (!dir) return { ok: false, reason: 'media_download_failed', kind };
+  let dirReal;
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    dirReal = fs.realpathSync(dir);
+  } catch {
+    return { ok: false, reason: 'media_download_failed', kind };
+  }
+
+  const timeoutMs = mediaTimeoutMs(mcfg);
+  const suggested = `${safeMediaStem(messageId)}.jpg`; // 只是建议名，适配器可自行命名
+  let res = null;
+  try {
+    res = await withTimeout(api.downloadMedia({
+      baseUrl: acct && acct.baseUrl,
+      token: acct && acct.token,
+      item,
+      destDir: dirReal,
+      fileName: suggested,
+      timeoutMs,
+    }), timeoutMs);
+  } catch {
+    return { ok: false, reason: 'media_download_failed', kind };
+  }
+  if (!res || typeof res.path !== 'string' || !res.path) {
+    return { ok: false, reason: 'media_download_failed', kind };
+  }
+
+  // 路径校验族：返回值的 realpath 必须落在 realpath(<media.dir>/inbound) 之下（防符号链接逃逸）。
+  let real;
+  try { real = fs.realpathSync(res.path); } catch { return { ok: false, reason: 'media_download_failed', kind }; }
+  const prefix = normPath(dirReal).replace(/\/+$/, '') + '/';
+  if (!normPath(real).startsWith(prefix)) {
+    // 不删：越界路径不是我们写的文件，动它等于越权
+    return { ok: false, reason: 'media_path_escape', kind };
+  }
+  let st;
+  try { st = fs.statSync(real); } catch { return { ok: false, reason: 'media_download_failed', kind }; }
+  const name = path.basename(real);
+  if (!st.isFile()) return { ok: false, reason: 'media_download_failed', kind, name };
+
+  const dropOwnFile = () => { try { fs.unlinkSync(real); } catch { /* ignore */ } };
+
+  const maxBytes = numOrNull(mcfg.inboundMaxBytes);
+  const limit = (maxBytes !== null && maxBytes > 0) ? maxBytes : 20971520;
+  if (st.size > limit) {
+    dropOwnFile();
+    return { ok: false, reason: 'media_too_large', kind, name, bytes: st.size };
+  }
+  const ext = path.extname(real).toLowerCase();
+  if (!inboundExts(mcfg).includes(ext)) {
+    dropOwnFile();
+    return { ok: false, reason: 'media_bad_ext', kind, name, bytes: st.size };
+  }
+  const mime = (res && typeof res.mime === 'string' && res.mime) ? res.mime : (mimeForExt(ext) || 'image/*');
+  const outKind = (res && (res.kind === 'image' || res.kind === 'file' || res.kind === 'video')) ? res.kind : kind;
+  return { ok: true, reason: null, path: real, mime, bytes: st.size, kind: outKind, name, ext };
+}
+
+// 入站媒体目录清理：先按 mtime 删过期（retainDays，0/非数字=不按时间删），
+// 再按总量上限（retainMaxBytes）从最旧开始删到不超限。只动普通文件（不跟符号链接、不递归）。
+// 返回值只含计数与字节数（调用方据此写日志；本函数不写任何日志/配置）。
+export function sweepMediaDir(dir, retainDays, retainMaxBytes, nowMs) {
+  const now = typeof nowMs === 'number' ? nowMs : Date.now();
+  const result = { removedExpired: 0, removedForSize: 0, kept: 0, bytes: 0, failed: 0 };
+  if (!dir) return result;
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch { return result; }
+  const days = numOrNull(retainDays);
+  const expireMs = (days !== null && days > 0) ? days * 86400000 : 0;
+  const maxTotal = numOrNull(retainMaxBytes);
+  const keep = [];
+  for (const name of names) {
+    const full = path.join(dir, name);
+    let st;
+    try { st = fs.lstatSync(full); } catch { result.failed += 1; continue; }
+    if (!st.isFile()) continue;
+    if (expireMs > 0 && now - st.mtimeMs > expireMs) {
+      try { fs.unlinkSync(full); result.removedExpired += 1; } catch { result.failed += 1; }
+      continue;
+    }
+    keep.push({ full, size: st.size, mtimeMs: st.mtimeMs });
+  }
+  let total = keep.reduce((sum, f) => sum + f.size, 0);
+  let keptCount = keep.length;
+  if (maxTotal !== null && maxTotal > 0 && total > maxTotal) {
+    keep.sort((a, b) => a.mtimeMs - b.mtimeMs || String(a.full).localeCompare(String(b.full)));
+    for (const f of keep) {
+      if (total <= maxTotal) break;
+      try {
+        fs.unlinkSync(f.full);
+        total -= f.size;
+        keptCount -= 1;
+        result.removedForSize += 1;
+      } catch { result.failed += 1; }
+    }
+  }
+  result.kept = keptCount;
+  result.bytes = total;
+  return result;
+}

@@ -53,6 +53,23 @@
 - `mailbox-direct.mjs` 的正文临时文件（`mailbox-direct-body-*.tmp`）同样在发送后删除，启动时清扫。
 - `wechat-ask.ps1` 的正文临时文件（`ask-body-*.txt`）在 `finally` 中删除，启动时清理 10 分钟前的残留。
 
+### 3.1 媒体文件（入站图片）
+
+图片进的是本地磁盘，**比文本更敏感**（可能是截图、二维码、证件、聊天记录）。口径：
+
+- **落盘位置**：`<media.dir>/inbound/`（默认 `<repo>/tmp/wechat-media/inbound`，`WECHAT_HUB_MEDIA_DIR` 可覆盖）。
+- **目录权限**：必须**只对当前用户可读**。不要指向共享盘、同步盘（OneDrive/坚果云等）或任何其他用户可写的目录；中台不加密文件，也不扫内容。
+- **路径白名单（入站）**：`downloadMedia` 返回的 `path` 的 realpath 必须落在 `realpath(<media.dir>/inbound)` 之下，否则 `media_path_escape`（**越界文件不删**：那不是中台写的文件）。超限/坏扩展名的**自己写的**文件会被删掉。
+- **脱敏（全链路）**：
+  - `inbox.jsonl` / `inbox-archive.jsonl`：媒体只记 `{kind:"image", count:1}`，**连 basename 都不记**；不记原始 `item_list`（里面是线上字段，可能带 aeskey/远端 url）。
+  - `hub-log.jsonl`：只记 `mediaName`（basename）/`mediaBytes`/`mediaKind`/`mime`，**绝不记绝对路径**。
+  - 分派正文临时文件（`body-<messageId>.txt`）：**唯一**允许出现图片绝对路径的地方（bot 要用 `read` 工具读），发完即删、启动时清扫。
+- **保留与清理**：`media.retainDays`（默认 7 天，按 mtime）与 `media.retainMaxBytes`（默认 512MB，从最旧开始删）；只动 `inbound/` 下的普通文件（不跟符号链接、不递归）。想更快清掉就把 retention 调小，或直接把整个目录删掉（中台会重建）。
+- **出站白名单**：`media.allowDirs`（realpath 白名单）+ `media.maxBytes` + `media.allowedExt` + `media.maxItemsPerMessage`；`allowDirs` 为空 = 媒体发送关闭。
+- **不支持的类型**：语音/文件/视频（MVP）**不下载、不落盘**，直接 `dropped(media_only_unsupported)` + P2 提示。
+- **适配器降级**：没导出 `downloadMedia`/`sendMedia` 时只降级（`media_unsupported`），不会崩、不会变相把文件交给第三方模块。
+- **已知限制**：图片不加密、扫不了恶意内容；bot 能读到整张图。引图风险由使用者自己的目录白名单与 retention 控制。
+
 ## 4. 日志与轮转
 
 中台/看门狗/总控**不做自动日志轮转**（避免运行期重命名丢行）。长期运行请自行轮转或清理：

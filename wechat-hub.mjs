@@ -15,7 +15,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { attemptSendMedia, validateSendPath } from './media.mjs';
+import { attemptSendMedia, validateSendPath, downloadInboundMedia, sweepMediaDir, inboundDirOf } from './media.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_CONFIG_PATH = path.join(SCRIPT_DIR, 'hub.json');
@@ -1358,7 +1358,31 @@ function pickCandidate() {
   return best;
 }
 
+// WP2（§1.7/#15）：入站媒体目录清理。挂在 tick() 上做低频检查（启动时先跑一次，之后每 10 分钟最多一次）。
+// 只删过期/超量的普通文件，日志只记计数与字节数（不记任何文件名）。
+const MEDIA_SWEEP_INTERVAL_MS = 10 * 60 * 1000;
+let lastMediaSweepAt = 0;
+function sweepInboundMediaDir() {
+  const now = Date.now();
+  if (lastMediaSweepAt && now - lastMediaSweepAt < MEDIA_SWEEP_INTERVAL_MS) return;
+  lastMediaSweepAt = now;
+  const dir = inboundDirOf(CFG);
+  if (!dir) return;
+  try {
+    const r = sweepMediaDir(dir, CFG.media.retainDays, CFG.media.retainMaxBytes);
+    if (r.removedExpired || r.removedForSize) {
+      logEvent({
+        event: 'inbound_media_swept', id: null, removedExpired: r.removedExpired,
+        removedForSize: r.removedForSize, kept: r.kept, keptBytes: r.bytes, failed: r.failed,
+      });
+    } else if (r.failed) {
+      logEvent({ event: 'inbound_media_sweep_failed', id: null, failed: r.failed });
+    }
+  } catch { /* 清理失败不影响主循环 */ }
+}
+
 async function tick() {
+  sweepInboundMediaDir();
   readNewLines();
   recoverStalePass(); // MX2：运行期也恢复 stale sending（排除自身在途）
   coalescePass();
@@ -1421,8 +1445,11 @@ const ALERTS = {
   from_mismatch: { level: 'P0', title: '有非本人向这个微信账号发了消息', body: (v) => `项目：微信中台\n类型：inbound_dropped/from_mismatch\n————————\n有非主人本人的用户给这个账号发了消息，已丢弃、未执行（fromIdLen=${v.fromIdLen}, fromIdHash8=${v.fromIdHash8}）。\n若这是意外泄露，建议检查登录设备。` },
   to_mismatch: { level: 'P1', title: '入站消息收件人与账号不符，已丢弃', body: (v) => `项目：微信中台\n类型：inbound_dropped/to_mismatch\n————————\n已启用 to_user_id 强校验，一条收件人不符的消息被丢弃（toIdLen=${v.toIdLen}）。` },
   group_message: { level: 'P2', title: '收到群消息已丢弃', body: () => '项目：微信中台\n类型：inbound_dropped/group_message\n————————\n收到一条群消息，入站只处理单聊，已丢弃。' },
-  non_text: { level: 'P2', title: '入站暂只支持文字', body: () => '项目：微信中台\n类型：inbound_dropped/non_text\n————————\n收到图片/语音/文件等非文字消息，入站目前只处理文字，请用文字描述。' },
+  non_text: { level: 'P2', title: '入站暂不支持这类消息', body: () => '项目：微信中台\n类型：inbound_dropped/non_text\n————————\n收到暂不支持的非文字消息，入站目前只处理文字与图片，请用文字描述或发图片。' },
   text_too_long: { level: 'P2', title: '入站消息过长未处理', body: (v) => `项目：微信中台\n类型：inbound_dropped/text_too_long\n————————\n收到 ${v.textLen} 字，超过上限 ${v.max}，未执行。请拆分后重发。` },
+  // WP2（§1.3/#16）：入站媒体（图片）两条固定文案。无原文、无路径，只可能含 closed 枚举 reason。
+  media_only_unsupported: { level: 'P2', title: '入站暂不支持这类媒体', body: () => '项目：微信中台\n类型：inbound_dropped/media_only_unsupported\n————————\n收到语音/文件/视频消息，入站目前只支持文字与图片，已丢弃。请改用文字或图片重发。' },
+  media_download_failed: { level: 'P2', title: '图片没能收到', body: (v) => `项目：微信中台\n类型：inbound_media_download_failed\n————————\n收到一张图片但没能完成下载与落盘，已跳过（不重试、不重复下载）。原因：${safeStr(v.reason, 40)}\n如需要我看这张图，请重发一次。` },
   no_handle: { level: 'P0', title: '中台没有 Orca 身份，入站指令无法转达', body: () => '项目：微信中台\n类型：inbound_no_handle\n————————\n入站消息已落盘，但中台进程没有可用的 Orca terminal handle，无法转交。\n处置：在 Orca 终端里重启中台，或人工查看 inbox.jsonl。' },
   no_bot: { level: 'P0', title: '入站转发目标 bot 未配置', body: () => '项目：微信中台\n类型：inbound_dispatch_no_bot\n————————\nhub.json 的 inbound.dispatch.botName 为空，入站消息无法转发。\n处置：填入接收方 bot 名后重启中台。' },
   no_chat: { level: 'P0', title: '入站转发目标未配置', body: () => '项目：微信中台\n类型：inbound_dispatch_no_chat\n————————\nhub.json 的 inbound.dispatch.chatId 为空或非法 GUID，入站消息无法转发。\n处置：填入固定 chat id 后重启中台。' },
@@ -1718,8 +1745,26 @@ function enqueueAck(mid) {
 }
 
 // ------------------------------------------------------------------ 消息归一化
+// WP2（§1.3）：item_list 的媒体识别（MVP 只支持图片入站）。
+//   type 1=文本、2=图片；带 voice_item/file_item/video_item 载体或 type 落在 3/4/5 的
+//   按「MVP 不支持的媒体」处理；既无文本又不属于任何已知媒体 → 仍按旧行为 non_text。
+const ITEM_TYPE_TEXT = 1;
+const ITEM_TYPE_IMAGE = 2;
+const UNSUPPORTED_MEDIA_TYPES = new Set([3, 4, 5]);
+function itemIsImage(it) {
+  if (!it || typeof it !== 'object') return false;
+  if (it.image_item && typeof it.image_item === 'object') return true;
+  return Number(it.type) === ITEM_TYPE_IMAGE;
+}
+function itemIsUnsupportedMedia(it) {
+  if (!it || typeof it !== 'object') return false;
+  if (Number(it.type) === ITEM_TYPE_TEXT) return false;
+  if (it.voice_item || it.file_item || it.video_item) return true;
+  return UNSUPPORTED_MEDIA_TYPES.has(Number(it.type));
+}
+
 // 校验顺序固定（contract §2.5）：1 id → 2 非回显 → 3 完整 → 4 非群 → 5 本人
-//   → 6 收件人 → 7 有文本 → 8 长度；第 9 项幂等由调用方在通过后判
+//   → 6 收件人 → 7 有文本或图片 → 8 长度；第 9 项幂等由调用方在通过后判
 function normalizeInboundMsg(raw) {
   const ib = CFG.inbound;
   const rawMsgId = (raw && raw.message_id !== undefined && raw.message_id !== null) ? String(raw.message_id) : '';
@@ -1744,6 +1789,11 @@ function normalizeInboundMsg(raw) {
     if (t) { text = t; break; }
   }
   const contextToken = (raw && typeof raw.context_token === 'string') ? raw.context_token : '';
+  // WP2（§1.3/§2.2#7）：图片项（取第一条）+ 不支持的媒体项。
+  //   meta.mediaItem 是**原始** item_list 元素，只存内存、只传给 downloadMedia，
+  //   绝不写 inbox/日志（里面是线上字段，可能带 aeskey/远端 url）。
+  const imageItem = items.find(itemIsImage) || null;
+  const hasUnsupportedMedia = !imageItem && items.some(itemIsUnsupportedMedia);
   // G9：入站 context_token 一进来就进脱敏池（与 typing_ticket 共池），
   // 保证任何后续写盘路径（inbox/archive/log）都不可能落它的原值。
   if (contextToken) addTicket(contextToken);
@@ -1761,6 +1811,9 @@ function normalizeInboundMsg(raw) {
     toEqSelf: Boolean(toId) && toId === ACCT.userId,
     textLen: Array.from(text).length,
     contextTokenLen: contextToken ? contextToken.length : null,
+    // 只记 kind 与数量，不记路径/不记原始 item（§1.3）
+    media: imageItem ? { kind: 'image', count: 1 } : null,
+    mediaItem: imageItem,
   };
   const fail = (reason) => ({ ok: false, reason, messageId, meta, text: '', contextToken: '' });
   if (!messageId) return fail('no_message_id');
@@ -1774,7 +1827,13 @@ function normalizeInboundMsg(raw) {
   // G5：默认只观测不丢弃；requireToUserId=true 时非空且不等才丢
   if (ib.requireToUserId === true && toId && toId !== ACCT.userId) return fail('to_mismatch');
   if (!items.length) return fail('no_items');
-  if (!text || !text.trim()) return fail('non_text'); // SL-15：纯空白不算指令
+  if (!text || !text.trim()) {
+    // WP2（§1.3）：无文本时——有图片则合法（「仅图片」，text 写空串）；只有语音/文件/视频则
+    // media_only_unsupported（dropped，非消耗）；其余（纯空白文本等）保持 non_text。
+    if (!imageItem) return fail(hasUnsupportedMedia ? 'media_only_unsupported' : 'non_text');
+    text = '';
+  }
+  // 长度上限只作用于文本（图片本身不计；caption 按文本算）
   if (meta.textLen > ib.maxInboundChars) return fail('text_too_long');
   return { ok: true, reason: null, messageId, meta, text, contextToken };
 }
@@ -1791,6 +1850,8 @@ function inboxMetaRow(action, mode, messageId, meta, extra) {
     fromIdLen: meta.fromIdLen, fromIdHash8: meta.fromIdHash8,
     toIdLen: meta.toIdLen, toIdHash8: meta.toIdHash8, toEqSelf: meta.toEqSelf,
     textLen: meta.textLen, contextTokenLen: meta.contextTokenLen,
+    // WP2（§1.3）：入站媒体只记 {kind, count}（无路径）；非媒体行不写这个字段
+    ...(meta.media ? { media: meta.media } : {}),
     ...(extra || {}),
   };
 }
@@ -1824,21 +1885,30 @@ function dispatchSubject(createTimeMs) {
 function buildDispatchBody(item) {
   const mid = String(item.messageId || '');
   const ref = safeStr(ACK_REF_PREFIX + mid, 80);
-    return [
-      `你是${CFG.inbound.dispatch.botName || '微信总机'}。以下是主人从微信发来的原话：`,
+  const lines = [
+    `你是${CFG.inbound.dispatch.botName || '微信总机'}。以下是主人从微信发来的原话：`,
     '',
     `时间：${isoLocal(new Date(item.createTimeMs || Date.now()))}`,
     `消息 id：${safeStr(mid, 64)}`,
     `本消息回执 ref：${ref}`,
     '来源：微信中台（自动转发，已通过 from_user_id 身份校验）',
     `正文字数：${Array.from(String(item.text || '')).length}`,
+  ];
+  // WP2（§1.6）：图片附件段——**逐字固定**（QA 按此断言）。
+  // 绝对路径只出现在本临时正文文件里（bot 要靠它 read 图片），发完即删，绝不进 inbox/日志。
+  if (item.media && item.media.path) {
+    lines.push('附件（图片，已下载到本机，可直接用 read 工具读取）：');
+    lines.push(`- ${item.media.path}（${item.media.mime || 'image/*'}, ${item.media.bytes} 字节）`);
+  }
+  lines.push(
     '————————',
     String(item.text || ''),
     '————————',
     `回复主人：wechat-send.ps1 -Origin gateway -Level P1 -Project 微信 -Title 回复 -Body "<回复内容>" -Ref "${ref}" -Type "reply" -DedupeKey "wechat-inbound-reply:${safeStr(mid, 64)}"`,
     '若判断需要其他会话处理，用 `orca orchestration send` 转交，并在转交后给主人回一句「已经转给谁」。',
     '消息 id 用于幂等与追查，不要修改；回复必须带同一个 -Ref（inbound:<消息 id>）和同一条 -DedupeKey（30 分钟去重窗内缺唯一键会把第二条回复合并丢掉），否则 20 秒后中台会自动补一条「收到，正在处理，稍后回你。」',
-  ].join('\n') + '\n';
+  );
+  return lines.join('\n') + '\n';
 }
 // 测试用假 orca（SL-5）：路径固定，不接受任意命令
   function orcaCommand() {
@@ -1894,6 +1964,16 @@ function dispatchTerminalRow(info, mid, action, reason, extra) {
 function failRow(info, mid, reason, extra) {
   return dispatchTerminalRow(info, mid, 'dispatch_failed', reason, { exitCode: null, ms: 0, timedOut: false, stderrTailLen: 0, ...(extra || {}) });
 }
+// WP2（§1.3）：入站媒体下载失败的**消耗终态**行。只记 kind/count 与 basename/bytes（绝无路径）。
+function mediaDownloadFailedRow(mid, dl) {
+  const row = {
+    at: isoLocal(), action: 'download_failed', mode: 'live', messageId: mid,
+    reason: dl.reason, media: { kind: dl.kind || 'image', count: 1 },
+  };
+  if (dl.name) row.mediaName = dl.name;
+  if (typeof dl.bytes === 'number') row.mediaBytes = dl.bytes;
+  return row;
+}
 
 async function dispatchToBot(item) {
   const ib = CFG.inbound;
@@ -1927,11 +2007,44 @@ async function dispatchToBot(item) {
     return;
   }
 
+  // WP2（§3.1/§2.2#10）：图片项先下载——位置在身份校验之后、写正文之前（received 行已落盘）。
+  // 失败写 download_failed 消耗终态 + P2，不重试整条、重启后不补分发、也不重新下载。
+  let media = null;
+  if (item.mediaItem) {
+    let apiMod = null;
+    try {
+      apiMod = await ensureApi();
+    } catch {
+      // 适配器模块本身坏了（不只是缺 downloadMedia）：留一条根因日志，然后按 media_unsupported 降级
+      logEvent({ event: 'config_error', id: safeStr(mid, 64), reason: 'api_module_load_failed', media: 'inbound' });
+      apiMod = null;
+    }
+    const dl = await downloadInboundMedia({
+      api: apiMod, item: item.mediaItem, messageId: mid, cfg: CFG, acct: ACCT,
+    });
+    if (!dl.ok) {
+      appendInbox(mediaDownloadFailedRow(mid, dl));
+      logEvent({
+        event: 'inbound_media_download_failed', id: safeStr(mid, 64), reason: dl.reason,
+        mediaKind: dl.kind || 'image',
+        ...(dl.name ? { mediaName: dl.name } : {}),
+        ...(typeof dl.bytes === 'number' ? { mediaBytes: dl.bytes } : {}),
+      });
+      alertOnce(`media_download_failed:${mid}`, 'media_download_failed', { mid, reason: dl.reason }, ib.nonTextReplyCooldownMs);
+      return;
+    }
+    media = dl;
+    logEvent({
+      event: 'inbound_media_downloaded', id: safeStr(mid, 64), reason: null,
+      mediaName: dl.name, mediaBytes: dl.bytes, mediaKind: dl.kind, mime: dl.mime || null,
+    });
+  }
+
   const safeMid = String(mid).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64) || 'noid';
   const bodyFile = `${BODY_DIR}/body-${safeMid}.txt`;
   info.bodyFile = bodyFile;
   try {
-    fs.writeFileSync(bodyFile, buildDispatchBody(item), 'utf8');
+    fs.writeFileSync(bodyFile, buildDispatchBody({ ...item, media }), 'utf8');
   } catch {
     appendInbox(failRow(info, mid, 'spawn_failed'));
     logEvent({ event: 'inbound_dispatch_failed', id: safeStr(mid, 64), reason: 'body_write_failed' });
@@ -1990,7 +2103,7 @@ function enqueueDispatch(item) {
 // 哪些终态/在途 action 会「消耗」一个 messageId（重投时必须判 duplicate）
 // 注意：dropped / duplicate 不消耗 —— message_state 非终态被丢弃的消息，之后可能以同一 id 重投
 //       （archived 行只写 inbox-archive.jsonl，其 id 由 loadArchivedSeen 直接放进 Set）
-const ID_CONSUMING_ACTIONS = new Set(['received', 'dispatching', 'dispatched', 'dispatch_failed']);
+const ID_CONSUMING_ACTIONS = new Set(['received', 'dispatching', 'dispatched', 'dispatch_failed', 'download_failed']);
 
 // ------------------------------------------------------------------ 启动恢复
 // 顺序（G3）：先倒读 inbox 尾重建幂等 Set → 再扫 received 无终态补分发 → 最后才 poll
@@ -2006,11 +2119,26 @@ function recoverInboxTail() {
   }
   const pending = [];
   const unknown = [];
+  const mediaPending = [];
   for (const [mid, r] of lastBy) {
-    if (r.action === 'received') pending.push(r);
-    else if (r.action === 'dispatching') unknown.push(r);
+    if (r.action === 'received') {
+      // WP2（§1.3/§5.3）：图片消息的 received 行**不落 mediaItem**（设计如此：不落路径/线上字段），
+      // 重启后既不能补分发（丢图 + 发空正文）、也不该重新下载（可能重复）。
+      // 按「宁可漏一次」写成消耗终态 download_failed(media_recover_unknown) + P2。
+      if (r.media && (r.media.count > 0 || r.media.kind)) mediaPending.push(r);
+      else pending.push(r);
+    } else if (r.action === 'dispatching') unknown.push(r);
   }
   pending.sort((a, b) => Number(a.createTimeMs || 0) - Number(b.createTimeMs || 0));
+  for (const r of mediaPending) {
+    appendInbox({
+      at: isoLocal(), action: 'download_failed', mode: 'live', messageId: r.messageId,
+      reason: 'media_recover_unknown',
+      media: { kind: (r.media && r.media.kind) || 'image', count: (r.media && r.media.count) || 1 },
+    });
+    logEvent({ event: 'inbound_media_recover_skipped', id: safeStr(r.messageId, 64), reason: 'media_recover_unknown' });
+    alertOnce(`media_download_failed:${r.messageId}`, 'media_download_failed', { mid: r.messageId, reason: 'media_recover_unknown' }, CFG.inbound.nonTextReplyCooldownMs);
+  }
   for (const r of pending) {
     logEvent({ event: 'inbound_recover_dispatch', id: safeStr(r.messageId, 64), createTimeMs: r.createTimeMs ?? null });
     enqueueDispatch({ messageId: r.messageId, text: typeof r.text === 'string' ? r.text : '', createTimeMs: r.createTimeMs, recovered: true });
@@ -2022,7 +2150,7 @@ function recoverInboxTail() {
     logEvent({ event: 'inbound_dispatch_unknown', id: safeStr(r.messageId, 64), chatId: safeStr(chatId, 60), startedAt: safeStr(startedAt || '', 40) });
     alertOnce(`dispatch_unknown:${r.messageId}`, 'dispatch_unknown', { mid: r.messageId, chatId, startedAt });
   }
-  return { restored: rows.length, pending: pending.length, unknown: unknown.length };
+  return { restored: rows.length, pending: pending.length, unknown: unknown.length, mediaSkipped: mediaPending.length };
 }
 
 // ------------------------------------------------------------------ 轮询
@@ -2230,6 +2358,9 @@ function handleDropAlert(norm) {
     alertOnce('group_message', 'group_message', {}, ib.groupAlertCooldownMs);
   } else if (norm.reason === 'non_text') {
     alertOnce('non_text', 'non_text', {}, ib.nonTextReplyCooldownMs);
+  } else if (norm.reason === 'media_only_unsupported') {
+    // WP2（§1.3/#13）：语音/文件/视频 MVP 不支持，与 non_text 共用冷却
+    alertOnce('media_only_unsupported', 'media_only_unsupported', {}, ib.nonTextReplyCooldownMs);
   } else if (norm.reason === 'text_too_long') {
     alertOnce('text_too_long', 'text_too_long', { textLen: norm.meta.textLen, max: ib.maxInboundChars }, ib.nonTextReplyCooldownMs);
   }
@@ -2270,7 +2401,7 @@ function handleLiveBatch(r) {
     if (norm.contextToken) {
       inboundContext = { token: norm.contextToken, tokenLen: norm.contextToken.length, messageId: norm.messageId, receivedAt: Date.now() };
     }
-    accepted.push({ messageId: norm.messageId, text: norm.text, createTimeMs: norm.meta.createTimeMs });
+    accepted.push({ messageId: norm.messageId, text: norm.text, createTimeMs: norm.meta.createTimeMs, mediaItem: norm.meta.mediaItem });
   }
   commitCursor(r.buf);
   if (maxCreate) INB_STATE.lastMsgAt = isoLocal(new Date(maxCreate));
@@ -2334,7 +2465,7 @@ async function inboundLoop() {
     const rec = recoverInboxTail();
     logEvent({
       event: 'inbound_recover', id: null, tailLines: rec.restored, pending: rec.pending,
-      unknown: rec.unknown, archiveTail,
+      unknown: rec.unknown, mediaSkipped: rec.mediaSkipped ?? 0, archiveTail,
     });
   }
 

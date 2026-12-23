@@ -85,7 +85,7 @@ export async function getUpdates({ baseUrl, token, get_updates_buf, timeoutMs, a
 | `context_token` | 可选；用于 8 分钟内的上下文回复；**中台只存内存，不落盘** |
 | `client_id` | `message_id` 缺失时的后备 id |
 
-> 只有单聊文本会被执行。图片/语音/文件等非文本消息会以 `non_text` 丢弃并回一条 P2 提示（带冷却）。
+> 单聊文本会被执行；图片（`item_list` 里的 `type:2`）需要适配器导出 `downloadMedia` 才能入站（见 §1.5、`docs/protocol.md` §3.9）。语音/文件/视频（MVP）仍以 `media_only_unsupported` 丢弃，其它无法识别的非文本以 `non_text` 丢弃，两者都回一条 P2 提示（带冷却）。
 
 ### 1.4 可选导出 `sendMedia`（出站媒体）
 
@@ -128,10 +128,18 @@ export async function sendMedia({
 export async function downloadMedia({
   baseUrl, token,        // 同上
   item,                  // item_list 的原始元素（含 image_item/media/aeskey 等线上字段）
-  destDir,               // 落盘目录（中台保证存在）；文件名由中台建议但不强制
+  destDir,               // 落盘目录（中台保证存在，例如 <media.dir>/inbound）
+  fileName,              // 建议文件名（如 `<safeMid>.jpg`）；只是建议，适配器可自行命名
   timeoutMs,             // hub.json.media.timeoutMs
 }) {}
 ```
+
+中台侧的硬口径（详见 `docs/protocol.md` §3.9）：
+
+- **返回值要能过白名单**：`path` 的 realpath 必须落在 `destDir` 之下，否则 `media_path_escape`；不要返回符号链接或目录外路径。
+- **失败直接用异常表示**即可，中台按 `media_download_failed`（超时/异常）、`media_too_large`、`media_bad_ext` 分类；下载失败**不重试**。
+- **只拿 `item`**：中台不接触媒体线上字段，也不会把 `item` 写盘/写日志。
+- **MVP 只处理图片**（`kind: 'image'`）；语音/文件/视频不会被调用。
 
 不导出 `downloadMedia` 时，含图片的入站消息会走 `download_failed(reason:"media_unsupported")` 终态（不重试、重启后不补分发），**纯文本路径完全不受影响**。
 

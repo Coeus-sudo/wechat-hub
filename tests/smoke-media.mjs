@@ -3,15 +3,19 @@
 //
 // WP1 covers the outbound half: adapter v2 (`sendMedia` optional export), the
 // `validateSendPath` whitelist family, media quota/interval, and the "hub never
-// retries media" rule. WP2 adds the inbound half to this same file.
+// retries media" rule. WP2 covers the inbound half: image download, the fixed
+// attachment section in the dispatch body, download_failed terminal states,
+// media_only_unsupported drops and the inbound directory sweep.
 //
 //   node tests/smoke-media.mjs
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { validateSendPath, classifyMediaError } from '../media.mjs';
+import { validateSendPath, classifyMediaError, sweepMediaDir, inboundDirOf } from '../media.mjs';
 import {
   mkTmpContext, cleanup, patchConfig, startHub, stopHub, waitFor, readJsonl, logEvents,
   makeChecker, appendOutboxRow, rowsFor, lastStateFor, givenUpReason,
+  installFakeOrca, readOrcaCalls, seedLiveInboundState, TEST_ACCOUNT_USER, sleep,
 } from './helpers.mjs';
 
 const { check, finish } = makeChecker();
@@ -324,6 +328,328 @@ try {
       'dry-run media row keeps the audit fields and the dryRun flag', JSON.stringify(delivered));
     check(!fs.existsSync(path.join(ctx.files.stub, 'sendmedia-log.jsonl')),
       'dry-run never calls api.sendMedia');
+  }
+
+  // ==========================================================================
+  // WP2 — inbound media: image download + dispatch attachment section
+  // ==========================================================================
+  const inDirOf = (c) => path.join(c.files.media, 'inbound');
+  const inboxActions = (c, mid) => readJsonl(c.cfg.inbound.inboxPath).filter((r) => r.messageId === mid).map((r) => r.action);
+  const inboxRows = (c, mid) => readJsonl(c.cfg.inbound.inboxPath).filter((r) => r.messageId === mid);
+  const normSlashes = (p) => String(p || '').replace(/\\/g, '/').toLowerCase();
+  function imageMsg(messageId, extra) {
+    return {
+      message_id: messageId,
+      from_user_id: TEST_ACCOUNT_USER,
+      to_user_id: TEST_ACCOUNT_USER,
+      create_time_ms: Date.now(),
+      item_list: [{ type: 2, image_item: { file_id: 'stub-file-1', aeskey: 'stub-aeskey' } }],
+      ...(extra || {}),
+    };
+  }
+  function captionMsg(messageId, text) {
+    return {
+      ...imageMsg(messageId),
+      item_list: [{ type: 1, text_item: { text } }, { type: 2, image_item: { file_id: 'stub-file-2' } }],
+    };
+  }
+  function voiceMsg(messageId) { return { ...imageMsg(messageId), item_list: [{ type: 3, voice_item: { duration: 3 } }] }; }
+  function fileMsg(messageId) { return { ...imageMsg(messageId), item_list: [{ type: 4, file_item: { file_name: 'a.pdf' } }] }; }
+
+  // 1+2) image only / image with caption -> dispatched, attachment section, no path in inbox/log
+  //      (also: the startup sweep removes an expired orphan file)
+  {
+    const ctx = newCtx({ inbound: true, adapter: { downloadMedia: true }, ackDelayMs: 600000 });
+    installFakeOrca(ctx);
+    seedLiveInboundState(ctx);
+    const inDir = inDirOf(ctx);
+    fs.mkdirSync(inDir, { recursive: true });
+    const orphan = path.join(inDir, 'old-orphan.jpg');
+    fs.writeFileSync(orphan, 'old');
+    const monthAgo = (Date.now() - 30 * 86400000) / 1000;
+    fs.utimesSync(orphan, monthAgo, monthAgo);
+
+    const midPlain = 'mid-img-0001';
+    const midCaption = 'mid-img-0002';
+    ctx.setUpdates([
+      { buf: 'c1', msgs: [imageMsg(midPlain), captionMsg(midCaption, '这是说明')] },
+      { buf: 'c2', msgs: [] },
+    ]);
+    const run = startHub(ctx);
+    const done = await waitFor(() => [midPlain, midCaption].every((m) => inboxActions(ctx, m).includes('dispatched')), 25000);
+    await stopHub(run);
+
+    check(done, 'inbound image messages reach dispatched',
+      `${inboxActions(ctx, midPlain).join('>')} / ${inboxActions(ctx, midCaption).join('>')} stderr=${run.stderr().slice(0, 160)}`);
+    check(inboxActions(ctx, midPlain).join('>') === 'received>dispatching>dispatched',
+      'image-only message walks received>dispatching>dispatched', inboxActions(ctx, midPlain).join('>'));
+
+    const calls = readOrcaCalls(ctx);
+    const callFor = (mid) => calls.find((c) => String(c.body || '').includes(mid)) || null;
+    const c1 = callFor(midPlain);
+    const c2 = callFor(midCaption);
+    const expectedPath = path.join(inDir, 'stub-media.jpg');
+    const expectedLine = `- ${expectedPath}（image/jpeg, 10 字节）`;
+    check(Boolean(c1) && String(c1.body).includes('附件（图片，已下载到本机，可直接用 read 工具读取）：'),
+      'dispatch body carries the fixed attachment header', String(c1 && c1.body).slice(0, 300));
+    check(Boolean(c1) && String(c1.body).includes(expectedLine),
+      'attachment line is "- <abs-path>（<mime>, <bytes> 字节）"', String(c1 && c1.body).split('\n').find((l) => l.startsWith('- ')) || '');
+    check(Boolean(c1) && String(c1.body).includes('- ' + expectedPath), 'the bot gets the absolute path it must read');
+    check(Boolean(c2) && String(c2.body).includes('这是说明') && String(c2.body).includes('附件（图片，已下载到本机'),
+      'caption message keeps the caption AND the attachment section', String(c2 && c2.body).slice(0, 300));
+
+    const recv1 = inboxRows(ctx, midPlain).find((r) => r.action === 'received');
+    check(Boolean(recv1) && recv1.text === '' && recv1.media && recv1.media.kind === 'image' && recv1.media.count === 1,
+      'received row of an image-only message: text:"" + media:{kind,count}', JSON.stringify(recv1));
+    const recv2 = inboxRows(ctx, midCaption).find((r) => r.action === 'received');
+    check(Boolean(recv2) && recv2.text === '这是说明' && recv2.media && recv2.media.kind === 'image',
+      'received row of a caption message keeps the caption text', JSON.stringify(recv2));
+
+    const inboxText = fs.readFileSync(ctx.cfg.inbound.inboxPath, 'utf8').toLowerCase();
+    check(!inboxText.includes(normSlashes(inDir)), 'inbox.jsonl never contains an absolute media path');
+    check(!inboxText.includes('stub-media.jpg') && !inboxText.includes('aeskey'),
+      'inbox.jsonl records no basename and no raw media fields (kind/count only)');
+    const logText = fs.readFileSync(ctx.cfg.logPath, 'utf8').toLowerCase();
+    check(!logText.includes(normSlashes(inDir)), 'hub-log.jsonl never contains an absolute media path');
+    check(logText.includes('stub-media.jpg'), 'hub-log.jsonl records the media basename for audit');
+
+    const dlLog = readJsonl(path.join(ctx.files.stub, 'downloadmedia-log.jsonl'));
+    check(dlLog.length === 2 && dlLog.every((e) => normSlashes(e.destDir).endsWith('/inbound')),
+      'downloadMedia is called once per image with destDir=<media.dir>/inbound',
+      JSON.stringify(dlLog.map((e) => e.destDir)));
+
+    check(!fs.existsSync(orphan), 'expired inbound media file is swept at hub start');
+    const swept = logEvents(ctx, 'inbound_media_swept');
+    check(swept.length === 1 && swept[0].removedExpired === 1,
+      'the sweep writes one inbound_media_swept event with the removed count', JSON.stringify(swept));
+    check(fs.existsSync(expectedPath), 'the freshly downloaded image is kept by the sweep');
+  }
+
+  // 3) adapter without downloadMedia -> download_failed(media_unsupported) + P2, no retry, no re-download on restart
+  {
+    const ctx = newCtx({ inbound: true, adapter: {}, ackDelayMs: 600000 });
+    installFakeOrca(ctx);
+    seedLiveInboundState(ctx);
+    const mid = 'mid-img-unsup';
+    ctx.setUpdates([{ buf: 'c1', msgs: [imageMsg(mid)] }, { buf: 'c2', msgs: [] }]);
+    const run = startHub(ctx);
+    const failed = await waitFor(() => inboxActions(ctx, mid).includes('download_failed'), 25000);
+    await stopHub(run);
+
+    const row = inboxRows(ctx, mid).find((r) => r.action === 'download_failed');
+    check(failed && Boolean(row) && row.reason === 'media_unsupported',
+      'missing downloadMedia -> download_failed(media_unsupported)', JSON.stringify(row));
+    check(inboxActions(ctx, mid).join('>') === 'received>download_failed',
+      'a failed download never writes a dispatching row', inboxActions(ctx, mid).join('>'));
+    check(readOrcaCalls(ctx).length === 0, 'a failed download never spawns Orca');
+
+    const alert = readJsonl(ctx.cfg.outboxPath).find((r) => r.type === 'alert' && String(r.dedupeKey || '').includes('media_download_failed'));
+    check(Boolean(alert) && alert.level === 'P2', 'the owner gets a P2 alert for the skipped image', JSON.stringify(alert));
+    check(Boolean(alert) && !normSlashes(alert.body).includes(normSlashes(ctx.files.media)),
+      'the P2 alert body carries no path');
+
+    // restart: download_failed consumes the id, so nothing is re-dispatched or re-downloaded
+    const run2 = startHub(ctx);
+    await sleep(2500);
+    await stopHub(run2);
+    const after = inboxActions(ctx, mid);
+    check(!after.includes('dispatching') && !after.includes('dispatched'),
+      'restart does not re-dispatch a download_failed message', after.join('>'));
+    check(after.filter((a) => a === 'download_failed').length === 1,
+      'restart does not download the image again', after.join('>'));
+    check(readOrcaCalls(ctx).length === 0, 'restart spawns nothing for a download_failed message');
+    check(after.includes('duplicate'), 'the re-delivered id is recognised as duplicate', after.join('>'));
+  }
+
+
+  // 3b) crash recovery: received+media (no terminal) -> download_failed(media_recover_unknown),
+  //     never re-dispatched and never re-downloaded (the image may already have been sent).
+  {
+    const ctx = newCtx({ inbound: true, adapter: { downloadMedia: true }, ackDelayMs: 600000 });
+    installFakeOrca(ctx);
+    seedLiveInboundState(ctx);
+    const mid = 'mid-img-recover';
+    fs.mkdirSync(path.dirname(ctx.cfg.inbound.inboxPath), { recursive: true });
+    fs.appendFileSync(ctx.cfg.inbound.inboxPath, JSON.stringify({
+      at: new Date().toISOString(), action: 'received', mode: 'live', messageId: mid,
+      text: '', textLen: 0, itemTypes: [2], media: { kind: 'image', count: 1 },
+    }) + '\n');
+    ctx.setUpdates([{ buf: 'c1', msgs: [] }]);
+    const run = startHub(ctx);
+    const done = await waitFor(() => inboxActions(ctx, mid).includes('download_failed'), 20000);
+    await stopHub(run);
+
+    const row = inboxRows(ctx, mid).find((r) => r.action === 'download_failed');
+    check(done && Boolean(row) && row.reason === 'media_recover_unknown',
+      'received+media without a terminal state recovers as download_failed(media_recover_unknown)', JSON.stringify(row));
+    check(!inboxActions(ctx, mid).includes('dispatching'), 'media recovery never re-dispatches');
+    check(readOrcaCalls(ctx).length === 0, 'media recovery never spawns Orca');
+    check(!fs.existsSync(path.join(ctx.files.stub, 'downloadmedia-log.jsonl')), 'media recovery never re-downloads');
+    check(logEvents(ctx, 'inbound_media_recover_skipped').length === 1,
+      'media recovery leaves an audit log event', JSON.stringify(logEvents(ctx, 'inbound_media_recover_skipped')));
+  }
+
+  // 4) downloadMedia returns a path outside the inbound dir -> media_path_escape
+  {
+    const ctx = newCtx({ inbound: true, adapter: { downloadMedia: true }, ackDelayMs: 600000 });
+    installFakeOrca(ctx);
+    seedLiveInboundState(ctx);
+    const outside = path.join(ctx.files.media, 'outside-secret.jpg');
+    fs.writeFileSync(outside, 'outside');
+    ctx.stubFile('downloadmedia-result.json', { path: outside, mime: 'image/jpeg', kind: 'image' });
+    const mid = 'mid-img-escape';
+    ctx.setUpdates([{ buf: 'c1', msgs: [imageMsg(mid)] }, { buf: 'c2', msgs: [] }]);
+    const run = startHub(ctx);
+    const failed = await waitFor(() => inboxActions(ctx, mid).includes('download_failed'), 25000);
+    await stopHub(run);
+
+    const row = inboxRows(ctx, mid).find((r) => r.action === 'download_failed');
+    check(failed && Boolean(row) && row.reason === 'media_path_escape',
+      'a download path outside <media.dir>/inbound -> media_path_escape', JSON.stringify(row));
+    check(fs.existsSync(outside), 'the hub never deletes a file outside the inbound dir');
+    check(readOrcaCalls(ctx).length === 0, 'a path-escape rejection never spawns Orca');
+  }
+
+  // 4b) the same via a link inside the inbound dir (file symlink, else a directory junction)
+  {
+    const ctx = newCtx({ inbound: true, adapter: { downloadMedia: true }, ackDelayMs: 600000 });
+    installFakeOrca(ctx);
+    seedLiveInboundState(ctx);
+    const inDir = inDirOf(ctx);
+    fs.mkdirSync(inDir, { recursive: true });
+    const outsideDir = path.join(ctx.files.media, 'outside-dir');
+    fs.mkdirSync(outsideDir, { recursive: true });
+    const outsideFile = path.join(outsideDir, 'outside-target.jpg');
+    fs.writeFileSync(outsideFile, 'outside');
+
+    let escapePath = null;
+    try {
+      const link = path.join(inDir, 'link-evil.jpg');
+      fs.symlinkSync(outsideFile, link, 'file');
+      escapePath = link;
+    } catch {
+      // no developer mode: a directory junction works unprivileged on Windows
+      try {
+        const jump = path.join(inDir, 'jump-dir');
+        fs.symlinkSync(outsideDir, jump, 'junction');
+        escapePath = path.join(jump, 'outside-target.jpg');
+      } catch { escapePath = null; }
+    }
+
+    if (!escapePath) {
+      console.log('SKIP  inbound symlink escape (cannot create links on this machine)');
+    } else {
+      ctx.stubFile('downloadmedia-result.json', { path: escapePath, mime: 'image/jpeg', kind: 'image' });
+      const mid = 'mid-img-link';
+      ctx.setUpdates([{ buf: 'c1', msgs: [imageMsg(mid)] }, { buf: 'c2', msgs: [] }]);
+      const run = startHub(ctx);
+      const failed = await waitFor(() => inboxActions(ctx, mid).includes('download_failed'), 25000);
+      await stopHub(run);
+      const row = inboxRows(ctx, mid).find((r) => r.action === 'download_failed');
+      check(failed && Boolean(row) && row.reason === 'media_path_escape',
+        'a link escaping the inbound dir -> media_path_escape', JSON.stringify(row));
+      check(readOrcaCalls(ctx).length === 0, 'link escape never spawns Orca');
+      check(fs.existsSync(outsideFile), 'link escape never deletes the outside target');
+    }
+  }
+
+  // 5a) downloaded file above media.inboundMaxBytes -> media_too_large (and the file is deleted)
+  {
+    const ctx = newCtx({ inbound: true, adapter: { downloadMedia: true }, ackDelayMs: 600000 });
+    installFakeOrca(ctx);
+    seedLiveInboundState(ctx);
+    patchConfig(ctx, { media: { ...ctx.cfg.media, inboundMaxBytes: 50 } });
+    ctx.stubFile('downloadmedia-result.json', { content: 'x'.repeat(200) });
+    const mid = 'mid-img-big';
+    ctx.setUpdates([{ buf: 'c1', msgs: [imageMsg(mid)] }, { buf: 'c2', msgs: [] }]);
+    const run = startHub(ctx);
+    const failed = await waitFor(() => inboxActions(ctx, mid).includes('download_failed'), 25000);
+    await stopHub(run);
+
+    const row = inboxRows(ctx, mid).find((r) => r.action === 'download_failed');
+    check(failed && Boolean(row) && row.reason === 'media_too_large',
+      'a download above media.inboundMaxBytes -> media_too_large', JSON.stringify(row));
+    check(Boolean(row) && row.mediaBytes === 200, 'the failure row keeps the byte count for audit', JSON.stringify(row));
+    check(!fs.existsSync(path.join(inDirOf(ctx), 'stub-media.jpg')), 'the oversized file is deleted from the inbound dir');
+    check(readOrcaCalls(ctx).length === 0, 'an oversized download never spawns Orca');
+  }
+
+  // 5b) downloaded file with an extension outside media.allowedExt -> media_bad_ext
+  {
+    const ctx = newCtx({ inbound: true, adapter: { downloadMedia: true }, ackDelayMs: 600000 });
+    installFakeOrca(ctx);
+    seedLiveInboundState(ctx);
+    ctx.stubFile('downloadmedia-result.json', { name: 'stub-media.txt', ext: '.txt', content: 'x' });
+    const mid = 'mid-img-txt';
+    ctx.setUpdates([{ buf: 'c1', msgs: [imageMsg(mid)] }, { buf: 'c2', msgs: [] }]);
+    const run = startHub(ctx);
+    const failed = await waitFor(() => inboxActions(ctx, mid).includes('download_failed'), 25000);
+    await stopHub(run);
+
+    const row = inboxRows(ctx, mid).find((r) => r.action === 'download_failed');
+    check(failed && Boolean(row) && row.reason === 'media_bad_ext',
+      'a non-image extension -> media_bad_ext', JSON.stringify(row));
+    check(!fs.existsSync(path.join(inDirOf(ctx), 'stub-media.txt')), 'the rejected file is deleted from the inbound dir');
+  }
+
+  // 6) voice/file/video without text -> dropped(media_only_unsupported) + P2, no download, no dispatch
+  {
+    const ctx = newCtx({ inbound: true, adapter: { downloadMedia: true }, ackDelayMs: 600000 });
+    installFakeOrca(ctx);
+    seedLiveInboundState(ctx);
+    const midVoice = 'mid-voice-0001';
+    const midFile = 'mid-file-0001';
+    ctx.setUpdates([{ buf: 'c1', msgs: [voiceMsg(midVoice), fileMsg(midFile)] }, { buf: 'c2', msgs: [] }]);
+    const run = startHub(ctx);
+    const dropped = await waitFor(() => [midVoice, midFile].every((m) => inboxActions(ctx, m).includes('dropped')), 25000);
+    await stopHub(run);
+
+    const rows = [midVoice, midFile].map((m) => inboxRows(ctx, m).find((r) => r.action === 'dropped'));
+    check(dropped && rows.every((r) => r && r.reason === 'media_only_unsupported'),
+      'voice/file without text -> dropped(media_only_unsupported)', JSON.stringify(rows));
+    check(rows.every((r) => r && !('media' in r)), 'dropped rows carry no media object', JSON.stringify(rows));
+    check(readOrcaCalls(ctx).length === 0, 'unsupported media is never dispatched');
+    check(!fs.existsSync(path.join(ctx.files.stub, 'downloadmedia-log.jsonl')), 'unsupported media is never downloaded');
+    const alert = readJsonl(ctx.cfg.outboxPath).find((r) => r.type === 'alert' && String(r.dedupeKey || '').includes('media_only_unsupported'));
+    check(Boolean(alert) && alert.level === 'P2', 'the owner gets one P2 alert for unsupported media', JSON.stringify(alert));
+    check(Boolean(alert) && !String(alert.body).includes('a.pdf') && !String(alert.body).includes(midVoice),
+      'the unsupported-media alert carries no original text, file name or message id', String(alert && alert.body));
+  }
+
+  // 7) sweepMediaDir (unit): expiry by mtime, then size cap from the oldest
+  {
+    const ctx = newCtx({});
+    const dir = path.join(ctx.files.media, 'sweep-expire');
+    fs.mkdirSync(dir, { recursive: true });
+    const old = path.join(dir, 'old.jpg');
+    fs.writeFileSync(old, 'x'.repeat(10));
+    const tenDaysAgo = (Date.now() - 10 * 86400000) / 1000;
+    fs.utimesSync(old, tenDaysAgo, tenDaysAgo);
+    const fresh = path.join(dir, 'fresh.jpg');
+    fs.writeFileSync(fresh, 'y'.repeat(10));
+    const r1 = sweepMediaDir(dir, 7, 0);
+    check(r1.removedExpired === 1 && r1.kept === 1 && !fs.existsSync(old) && fs.existsSync(fresh),
+      'sweepMediaDir removes files older than retainDays and keeps the rest', JSON.stringify(r1));
+
+    const dir2 = path.join(ctx.files.media, 'sweep-size');
+    fs.mkdirSync(dir2, { recursive: true });
+    const mk = (name, size, ageDays) => {
+      const f = path.join(dir2, name);
+      fs.writeFileSync(f, 'z'.repeat(size));
+      const t = (Date.now() - ageDays * 86400000) / 1000;
+      fs.utimesSync(f, t, t);
+      return f;
+    };
+    const a = mk('a.jpg', 100, 3);
+    const b = mk('b.jpg', 100, 2);
+    const c = mk('c.jpg', 100, 1);
+    const r2 = sweepMediaDir(dir2, 0, 150);
+    check(r2.removedForSize === 2 && !fs.existsSync(a) && !fs.existsSync(b) && fs.existsSync(c) && r2.bytes === 100,
+      'sweepMediaDir drops the oldest files until the total fits retainMaxBytes', JSON.stringify(r2));
+
+    const r3 = sweepMediaDir(path.join(ctx.files.media, 'does-not-exist'), 7, 100);
+    check(r3.removedExpired === 0 && r3.removedForSize === 0 && r3.kept === 0,
+      'sweepMediaDir tolerates a missing directory', JSON.stringify(r3));
   }
 } finally {
   cleanup(ctxs);

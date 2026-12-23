@@ -131,16 +131,17 @@ queued ──> sending ──(成功)──> delivered(messageId, mediaName/medi
 
 ### 3.1 `inbox.jsonl`（执行队列）
 
-通用字段：`at` / `action` / `messageId` / `mode`。`action` 枚举：`received` / `dispatching` / `dispatched` / `dispatch_failed` / `dropped` / `duplicate` / `archived`。
+通用字段：`at` / `action` / `messageId` / `mode`。`action` 枚举：`received` / `dispatching` / `dispatched` / `dispatch_failed` / `download_failed` / `dropped` / `duplicate` / `archived`。
 
 - `text`（原文）只出现在 `received` 行（live 路径）。`archived` 行只写 `textPreview`（≤200 字截断预览）；`dropped` 行不存原文。
+- `media`（可选，图片消息）：只记 `{kind:"image", count:1}`，**不记路径、不记 basename、不记线上字段**（见 §3.9）。
 - 元数据：`clientId`、`createTimeMs`、`messageType`、`messageState`、`groupPresent`、`itemTypes[]`、`fromIdLen`、`fromIdHash8`、`toIdLen`、`toIdHash8`、`toEqSelf`、`textLen`、`contextTokenLen`、`reason`。
 - `dispatch` 对象（仅 `dispatching` / `dispatched` / `dispatch_failed`）：
   `{to, chatId, startedAt, bodyFile?, timeoutMs, exitCode?, ms?, orcaMessageId?, timedOut?, stderrTailLen?}`。
-- `reason` 枚举：`no_message_id` | `bot_echo` | `state_not_final` | `group_message` | `from_mismatch` | `to_mismatch` | `non_text` | `no_items` | `text_too_long` | `duplicate` | `spawn_failed` | `orca_timeout` | `orca_nonzero` | `no_bot_name` | `no_chat_id` | `no_handle`，以及忽略原因如 `file_too_large` 等。
-- 校验顺序固定：`message id` → 非 bot 回显 → `message_state ∈ {0,2}` → 非群 → `from_user_id === 账号 userId` → `to_user_id`（默认仅观测，不建议开启）→ 有非空文本 → 长度 ≤ `maxInboundChars` → 幂等。
-- 幂等集合只收「消耗 id」的 action：`received` / `dispatching` / `dispatched` / `dispatch_failed` / `archived`；`dropped` 与 `duplicate` 不消耗 id。
-- **崩溃恢复**：启动时倒读 `inbox.jsonl` 尾部重建幂等集合；`received` 无终态 → 补分发；`dispatching` 无终态 → 记 `dispatch_unknown` + P0，**不自动重试**。
+- `reason` 枚举：`no_message_id` | `bot_echo` | `state_not_final` | `group_message` | `from_mismatch` | `to_mismatch` | `non_text` | `media_only_unsupported` | `no_items` | `text_too_long` | `duplicate` | `spawn_failed` | `orca_timeout` | `orca_nonzero` | `no_bot_name` | `no_chat_id` | `no_handle`；媒体终态行的 reason：`media_unsupported` | `media_download_failed` | `media_path_escape` | `media_too_large` | `media_bad_ext` | `media_recover_unknown`；以及忽略原因如 `file_too_large` 等。
+- 校验顺序固定：`message id` → 非 bot 回显 → `message_state ∈ {0,2}` → 非群 → `from_user_id === 账号 userId` → `to_user_id`（默认仅观测，不建议开启）→ 有非空文本或图片 → 长度 ≤ `maxInboundChars`（仅文本）→ 幂等。
+- 幂等集合只收「消耗 id」的 action：`received` / `dispatching` / `dispatched` / `dispatch_failed` / `download_failed` / `archived`；`dropped` 与 `duplicate` 不消耗 id。
+- **崩溃恢复**：启动时倒读 `inbox.jsonl` 尾部重建幂等集合；`received` 无终态 → 补分发；`dispatching` 无终态 → 记 `dispatch_unknown` + P0，**不自动重试**；`received` 带 `media` 且无终态 → 写 `download_failed(media_recover_unknown)` + P2，**不补分发也不重新下载**（见 §3.9）。
 - **信任边界**：`inbox.jsonl` 没有认证，任何能写这个目录的进程都能伪造 `received` 行（下次启动会被补分发）。只允许中台写。
 
 ### 3.2 `inbox-archive.jsonl`
@@ -219,6 +220,8 @@ queued ──> sending ──(成功)──> delivered(messageId, mediaName/medi
 | 分发失败/超时/非零退出 | `dispatch_failed` + P0；不自动重试（避免重复执行） |
 | `dispatching` 无终态（进程中途死） | 重启后 `inbound_dispatch_unknown` + P0；不自动重试 |
 | 非文本 / 群消息 / 非本人 / 超长 | 丢弃；按类型聚合告警（P0/P1/P2，带冷却） |
+| 入站图片下载/落盘失败（含越界、超限、坏扩展名、适配器未导出 `downloadMedia`） | `download_failed` 消耗终态 + P2；不重试整条、重启后不补分发也不重新下载（§3.9） |
+| 语音/文件/视频且无文本 | `dropped(media_only_unsupported)` + P2（与 `non_text` 共用冷却） |
 | baseline 阶段失败 | 不退出、退避重试；累计 10 次 P0 `baseline_stalled` |
 | `--dry-run` | 不 poll、不 spawn，只记 `inbound_disabled reason=dry_run`（测试桩模式除外） |
 
@@ -226,6 +229,54 @@ queued ──> sending ──(成功)──> delivered(messageId, mediaName/medi
 
 中台侧 `alertOnce` 的内存冷却（重启清零）+ 出站 30 分钟 `dedupeKey` 去重两层叠加：
 
-- 逐消息告警（`dedupeKey` 含 `messageId`）：`dispatch_failed:<mid>` / `dispatch_unknown:<mid>` / `no_handle:<mid>` / `no_bot:<mid>` / `no_chat:<mid>` / `body_write_failed:<mid>`，每次入队不过中台冷却；但 30 分钟窗口内同 key 的第 2 条起合并为 `deduped`（手机上只会看到第一条）。
-- 聚合告警：`from_mismatch` / `to_mismatch` / `group_message` / `non_text` / `text_too_long` 按配置的冷却时间；`poll_fail` / `baseline_*` 由触发条件限流。
+- 逐消息告警（`dedupeKey` 含 `messageId`）：`dispatch_failed:<mid>` / `dispatch_unknown:<mid>` / `no_handle:<mid>` / `no_bot:<mid>` / `no_chat:<mid>` / `body_write_failed:<mid>` / `media_download_failed:<mid>`，每次入队不过中台冷却；但 30 分钟窗口内同 key 的第 2 条起合并为 `deduped`（手机上只会看到第一条）。
+- 聚合告警：`from_mismatch` / `to_mismatch` / `group_message` / `non_text` / `media_only_unsupported` / `text_too_long` 按配置的冷却时间；`poll_fail` / `baseline_*` 由触发条件限流。
 - 要看真实发生次数请看 `hub-log.jsonl` 与 `inbound-state.json.lastError.failures`，不要看手机收到的条数。
+### 3.9 入站媒体（图片，MVP）
+
+**接受范围**：单聊、`from_user_id === 账号 userId`、`item_list` 里带 **`type:2` 图片项**（取第一条）。
+文本（`type:1`）同时存在时就是 caption，可缺席。语音/文件/视频（带 `voice_item`/`file_item`/`video_item`，或 `type ∈ {3,4,5}`）且无文本 → `dropped(reason:"media_only_unsupported")` + P2；既无文本又不属于任何已知媒体 → 仍是 `non_text`。
+
+**`received` 行**：`text` 在「仅图片」时写 `""`，有 caption 时写 caption 原文；`media` 为 `{"kind":"image","count":1}`。
+原始 `item_list` 元素（`meta.mediaItem`）**只存内存**、只交给 `downloadMedia`，绝不落盘。
+
+**下载与校验**（`media.mjs` 的 `downloadInboundMedia`）：
+
+- 时机：`received` 行落盘之后、`enqueueDispatch` 之前（实际在 `dispatchToBot` 内、写正文之前）；身份校验已在上游 `normalizeInboundMsg` 完成。
+- 落盘目录：`<media.dir>/inbound/`（`WECHAT_HUB_MEDIA_DIR` 覆盖 `<repo>/tmp/wechat-media`）；目录由 hub 保证存在；文件名建议 `<safeMid>.<ext>`（`fileName` 只是建议，适配器可自行命名）。
+- 返回值校验：`path` 的 realpath 必须落在 `realpath(<media.dir>/inbound)` 之下，否则 `media_path_escape`（越界文件不删）。
+- 大小 `> media.inboundMaxBytes`（默认 20MB）→ `media_too_large`；扩展名不在 `media.allowedExt` → `media_bad_ext`。这两种会删掉刚写进 inbound 目录的那个文件。
+- 超时用 `media.timeoutMs`（默认 90s，与出站共用；不混 `sendTimeoutMs`）。
+- 适配器未导出 `downloadMedia` → `media_unsupported`。
+
+**失败终态**：任一失败都写 `download_failed`（**消耗终态**，在 `ID_CONSUMING_ACTIONS` 里）：
+
+```json
+{"at":"…","action":"download_failed","mode":"live","messageId":"…","reason":"media_path_escape",
+ "media":{"kind":"image","count":1},"mediaName":"<basename>","mediaBytes":12345}
+```
+
+- 不重试整条消息、不写 `dispatching`、重启后不补分发（`download_failed` 消耗 id）。
+- 同时发 P2 `media_download_failed`（逐消息 `dedupeKey`，30 分钟窗内合并）；文案只带 reason 枚举，不含路径/原文。
+- 日志：失败 `inbound_media_download_failed`（`reason`/`mediaKind`/`mediaName`/`mediaBytes`），成功 `inbound_media_downloaded`（同上 + `mime`）。
+
+**分派正文的附件段**（`buildDispatchBody`，逐字固定；QA 按此断言）：在 `正文字数：N` 之后、第一个 `————————` 之前追加两行：
+
+```
+附件（图片，已下载到本机，可直接用 read 工具读取）：
+- <abs-path>（<mime>, <bytes> 字节）
+```
+
+`<abs-path>` 是下载后的真实绝对路径（bot 要用 `read` 工具读）。它**只存在于该正文临时文件里**（子进程结束即删），绝不进 `inbox.jsonl` / `hub-log.jsonl`。
+
+**脱敏口径**：`inbox.jsonl` 只记 `{kind, count}`；`hub-log.jsonl` 只记 `mediaName`（basename）/`mediaBytes`/`mediaKind`/`mime`；`download_failed` 行可带 basename + bytes。绝对路径只允许出现在两处：出站首行的 `media[].path`（本地数据文件）与上面这个正文临时文件。
+
+**baseline**：只归档不下载（`archived` 行同样只记 `{kind,count}` + `textPreview`）。
+
+**重启恢复**：`received` 带 `media` 且无终态（进程在下载/分发中途死）→ 写 `download_failed(reason:"media_recover_unknown")` + P2，**不补分发也不重新下载**（图片可能在崩溃前已发出，重做只会让主人收到两条）。
+
+**目录清理**（`sweepMediaDir`，`tick()` 里低频调用：启动时先跑一次，之后每 10 分钟最多一次）：
+
+- 按 mtime 删超过 `media.retainDays`（默认 7 天）的文件；
+- 再按总量上限 `media.retainMaxBytes`（默认 512MB）从最旧开始删到不超限；
+- 只动普通文件（不跟符号链接、不递归），日志只记计数与字节数：`inbound_media_swept` / `inbound_media_sweep_failed`。

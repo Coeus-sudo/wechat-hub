@@ -606,6 +606,10 @@ try {
     ctx.setUpdates([{ buf: 'c1', msgs: [] }]);
     const run = startHub(ctx);
     const done = await waitFor(() => [midReceived, midExecuting].every((m) => inboxActions(ctx, m).includes('executed_unknown')), 20000);
+    // 恢复路径同样是「先写终态行、再 alertOnce 追加 outbox 告警」，所以先等告警落地再停进程
+    const p0Rows = () => readJsonl(ctx.cfg.outboxPath)
+      .filter((r) => r.level === 'P0' && String(r.dedupeKey || '').includes('executed_unknown'));
+    const alerted = await waitFor(() => p0Rows().length > 0, 20000);
     await stopHub(run);
 
     check(done, 'received+command and executing both recover as executed_unknown',
@@ -616,8 +620,8 @@ try {
     check(Boolean(r2) && r2.reason === 'recover_after_executing', 'executing -> recover_after_executing', JSON.stringify(r2));
     check(!inboxActions(ctx, midReceived).includes('dispatching') && readOrcaCalls(ctx).length === 0,
       'a recovered command is never re-run or dispatched');
-    const p0 = readJsonl(ctx.cfg.outboxPath).filter((r) => r.level === 'P0' && String(r.dedupeKey || '').includes('executed_unknown'));
-    check(p0.length > 0, 'recovered commands raise a P0 alert', JSON.stringify(p0.map((r) => r.title)));
+    const p0 = p0Rows();
+    check(alerted && p0.length > 0, 'recovered commands raise a P0 alert', JSON.stringify(p0.map((r) => r.title)));
   }
 
   // ==================================================== .gitignore negative guard

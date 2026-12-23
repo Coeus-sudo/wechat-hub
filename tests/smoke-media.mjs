@@ -47,6 +47,16 @@ function setupMedia(ctx, opts) {
   });
 }
 
+// 告警行是在终态行之后才追加到 outbox 的（appendInbox → logEvent → alertOnce），跨进程有微窗口：
+// 断言 outbox 里的 alert 之前必须**先等它落地**，不能只等 inbox 终态就 stopHub。
+function alertRowFor(ctx, needle) {
+  return readJsonl(ctx.cfg.outboxPath)
+    .find((r) => r.type === 'alert' && String(r.dedupeKey || '').includes(needle)) || null;
+}
+function waitForAlert(ctx, needle, timeoutMs) {
+  return waitFor(() => Boolean(alertRowFor(ctx, needle)), timeoutMs || 20000);
+}
+
 // Union of every string value in a status row: used to prove no absolute path leaks.
 function rowText(row) { return Object.values(row || {}).filter((v) => typeof v === 'string').join('\n'); }
 
@@ -475,6 +485,7 @@ try {
     ctx.setUpdates([{ buf: 'c1', msgs: [imageMsg(mid)] }, { buf: 'c2', msgs: [] }]);
     const run = startHub(ctx);
     const failed = await waitFor(() => inboxActions(ctx, mid).includes('download_failed'), 25000);
+    const alerted = await waitForAlert(ctx, 'media_download_failed');   // 先等告警落地，避免 stopHub 抢跑
     await stopHub(run);
 
     const row = inboxRows(ctx, mid).find((r) => r.action === 'download_failed');
@@ -484,8 +495,9 @@ try {
       'a failed download never writes a dispatching row', inboxActions(ctx, mid).join('>'));
     check(readOrcaCalls(ctx).length === 0, 'a failed download never spawns Orca');
 
-    const alert = readJsonl(ctx.cfg.outboxPath).find((r) => r.type === 'alert' && String(r.dedupeKey || '').includes('media_download_failed'));
-    check(Boolean(alert) && alert.level === 'P2', 'the owner gets a P2 alert for the skipped image', JSON.stringify(alert));
+    const alert = alertRowFor(ctx, 'media_download_failed');
+    check(alerted && Boolean(alert) && alert.level === 'P2',
+      'the owner gets a P2 alert for the skipped image', JSON.stringify(alert));
     check(Boolean(alert) && !normSlashes(alert.body).includes(normSlashes(ctx.files.media)),
       'the P2 alert body carries no path');
 
@@ -643,6 +655,7 @@ try {
     ctx.setUpdates([{ buf: 'c1', msgs: [voiceMsg(midVoice), fileMsg(midFile)] }, { buf: 'c2', msgs: [] }]);
     const run = startHub(ctx);
     const dropped = await waitFor(() => [midVoice, midFile].every((m) => inboxActions(ctx, m).includes('dropped')), 25000);
+    const alerted = await waitForAlert(ctx, 'media_only_unsupported');   // 先等告警落地，避免 stopHub 抢跑
     await stopHub(run);
 
     const rows = [midVoice, midFile].map((m) => inboxRows(ctx, m).find((r) => r.action === 'dropped'));
@@ -651,8 +664,9 @@ try {
     check(rows.every((r) => r && !('media' in r)), 'dropped rows carry no media object', JSON.stringify(rows));
     check(readOrcaCalls(ctx).length === 0, 'unsupported media is never dispatched');
     check(!fs.existsSync(path.join(ctx.files.stub, 'downloadmedia-log.jsonl')), 'unsupported media is never downloaded');
-    const alert = readJsonl(ctx.cfg.outboxPath).find((r) => r.type === 'alert' && String(r.dedupeKey || '').includes('media_only_unsupported'));
-    check(Boolean(alert) && alert.level === 'P2', 'the owner gets one P2 alert for unsupported media', JSON.stringify(alert));
+    const alert = alertRowFor(ctx, 'media_only_unsupported');
+    check(alerted && Boolean(alert) && alert.level === 'P2',
+      'the owner gets one P2 alert for unsupported media', JSON.stringify(alert));
     check(Boolean(alert) && !String(alert.body).includes('a.pdf') && !String(alert.body).includes(midVoice),
       'the unsupported-media alert carries no original text, file name or message id', String(alert && alert.body));
   }

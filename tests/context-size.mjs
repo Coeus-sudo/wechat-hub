@@ -55,6 +55,7 @@ function user(content = 'SECRET_USER_TEXT') {
 let multi;
 let partial;
 let fallback;
+let totalWins;
 let noAssistant;
 let missing;
 
@@ -66,21 +67,26 @@ try {
     assistant({ input: 100, cacheRead: 20, output: 30 }, 'SECRET_ASSISTANT_ONE'),
     '',
     '{not valid json',
-    assistant({ input: 200, cacheRead: 50, output: 25 }, 'SECRET_ASSISTANT_TWO'),
+    assistant({ totalTokens: 275, input: 200, cacheRead: 50, cacheWrite: 0, output: 25 }, 'SECRET_ASSISTANT_TWO'),
     user('SECRET_TRAILING_USER'),
   ]);
 
-  // 2) Missing fields count as 0; cacheWrite is reported but not summed; no output field.
+  // 2) No totalTokens: fall back to input+cacheRead+cacheWrite+output; missing fields count as 0.
   partial = writeFixture('partial.jsonl', [
     assistant({ input: 10, cacheRead: 5, cacheWrite: 7 }),
   ]);
 
-  // 3) Fallback to totalTokens when input/cacheRead/output are all absent.
+  // 3) totalTokens is primary.
   fallback = writeFixture('fallback.jsonl', [
     assistant({ totalTokens: 12345 }),
   ]);
 
-  // 4) No assistant messages at all.
+  // 4) totalTokens wins even when component fields are also present.
+  totalWins = writeFixture('total-wins.jsonl', [
+    assistant({ totalTokens: 999, input: 1, cacheRead: 2, cacheWrite: 3, output: 4 }),
+  ]);
+
+  // 5) No assistant messages at all.
   noAssistant = writeFixture('no-assistant.jsonl', [
     user('SECRET_ONLY_USER'),
     line({ type: 'session', id: 'fixture-session' }),
@@ -97,37 +103,46 @@ try {
     check(data !== null, 'json: stdout is valid JSON');
     const f = data && Array.isArray(data.files) ? data.files[0] : null;
     check(!!f, 'json: has files entry');
-    check(f && f.contextTokens === 275, 'last assistant usage summed (200+50+25)', `got=${f && f.contextTokens}`);
+    check(f && f.contextTokens === 275, 'last assistant totalTokens used (275)', `got=${f && f.contextTokens}`);
     check(f && f.assistantMessages === 2, 'counts assistant messages', `got=${f && f.assistantMessages}`);
     check(f && f.hasUsage === true && f.fallback === false, 'hasUsage true / fallback false');
     check(f && f.malformedLines === 1, 'malformed line skipped and counted', `got=${f && f.malformedLines}`);
     check(f && f.overThreshold === null && f.threshold === null, 'no threshold => overThreshold null');
     check(f && typeof f.path === 'string' && f.path.endsWith('multi.jsonl'), 'entry includes path');
-    check(f && f.breakdown && f.breakdown.input === 200 && f.breakdown.cacheRead === 50
-      && f.breakdown.output === 25 && f.breakdown.cacheWrite === 0, 'breakdown fields present');
+    check(f && f.breakdown && f.breakdown.totalTokens === 275 && f.breakdown.input === 200
+      && f.breakdown.cacheRead === 50 && f.breakdown.output === 25 && f.breakdown.cacheWrite === 0,
+    'breakdown fields present');
     check(!r.stdout.includes('SECRET_') && !r.stderr.includes('SECRET_'), 'never prints message content');
   }
 
-  // --- Missing fields count as 0, cacheWrite excluded from sum ---
+  // --- Missing totalTokens: fallback sum includes cacheWrite, missing fields count as 0 ---
   {
     const r = runTool(['--json', partial]);
     check(r.status === 0, 'partial: exits 0', `status=${r.status}`);
     const f = JSON.parse(r.stdout).files[0];
-    check(f.contextTokens === 15, 'input+cacheRead with missing output=0', `got=${f.contextTokens}`);
+    check(f.contextTokens === 22, 'input+cacheRead+cacheWrite with missing output=0', `got=${f.contextTokens}`);
     check(f.breakdown.input === 10 && f.breakdown.cacheRead === 5 && f.breakdown.output === 0,
       'breakdown keeps zero for missing fields');
     check(f.breakdown.cacheWrite === 7, 'breakdown reports cacheWrite');
-    check(f.hasUsage === true && f.fallback === false, 'partial: hasUsage true / fallback false');
+    check(f.hasUsage === true && f.fallback === true, 'partial: hasUsage true / fallback true');
   }
 
-  // --- Fallback to totalTokens ---
+  // --- totalTokens primary ---
   {
     const r = runTool(['--json', fallback]);
     check(r.status === 0, 'fallback: exits 0', `status=${r.status}`);
     const f = JSON.parse(r.stdout).files[0];
-    check(f.contextTokens === 12345, 'falls back to totalTokens', `got=${f.contextTokens}`);
-    check(f.fallback === true && f.hasUsage === true, 'fallback flagged in output');
+    check(f.contextTokens === 12345, 'uses totalTokens', `got=${f.contextTokens}`);
+    check(f.fallback === false && f.hasUsage === true, 'totalTokens primary is not fallback');
     check(f.breakdown.totalTokens === 12345, 'breakdown reports totalTokens');
+  }
+
+  {
+    const r = runTool(['--json', totalWins]);
+    check(r.status === 0, 'total-wins: exits 0', `status=${r.status}`);
+    const f = JSON.parse(r.stdout).files[0];
+    check(f.contextTokens === 999, 'totalTokens wins over component sum', `got=${f.contextTokens}`);
+    check(f.fallback === false && f.hasUsage === true, 'total-wins: fallback false');
   }
 
   // --- No assistant messages: zero + hasUsage false, no crash ---
@@ -146,6 +161,7 @@ try {
     check(r.status === 0, 'human: exits 0', `status=${r.status}`);
     check(r.stdout.includes('contextTokens=275'), 'human: shows contextTokens', r.stdout.trim());
     check(r.stdout.includes('hasUsage=true'), 'human: shows hasUsage');
+    check(r.stdout.includes('totalTokens=275'), 'human: shows totalTokens');
     check(!r.stdout.includes('SECRET_'), 'human: never prints message content');
   }
 

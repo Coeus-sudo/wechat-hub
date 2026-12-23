@@ -10,12 +10,12 @@
 
 1. 顺序扫描 JSONL 文件，只关心 `type:"message"` 且 `message.role === "assistant"` 的记录；
 2. 取**最后一条** assistant 消息的 `message.usage`；
-3. `contextTokens = input + cacheRead + output`，缺失字段按 `0` 计；
-4. 若 `input` / `cacheRead` / `output` **全部缺失**但存在 `totalTokens`，则回退使用 `totalTokens`（输出中 `fallback: true` 标注）；
+3. `contextTokens = usage.totalTokens`（首选口径；`totalTokens` 存在且为非负数值时直接使用）；
+4. 若 `totalTokens` 缺失或不是合法数值，则回退为 `input + cacheRead + cacheWrite + output`，缺失字段按 `0` 计，并在输出中标注 `fallback: true`；
 5. 文件里没有任何 assistant 消息（或最后一条 assistant 没有 usage）时，`contextTokens` 为 `0`、`hasUsage` 为 `false`，不会报错；
 6. 空行与无法解析的损坏行会被跳过，损坏行数量记入 `malformedLines`。
 
-`breakdown` 中的 `cacheWrite` 与 `totalTokens` 仅作展示，不参与 `input + cacheRead + output` 的求和。
+`breakdown` 展示 `input` / `cacheRead` / `cacheWrite` / `output` / `totalTokens` 原值（缺失记 0）；`totalTokens` 是首选口径，只有回退求和时才把 `cacheWrite` 计入。
 
 ## 用法
 
@@ -36,7 +36,7 @@ node tools/context-size.mjs --help
 人类可读输出示例（每行一个文件）：
 
 ```text
-session-a.jsonl: contextTokens=275 (input=200 cacheRead=50 output=25 cacheWrite=0) assistantMessages=2 hasUsage=true fallback=false overThreshold=false threshold=100000
+   session-a.jsonl: contextTokens=275 (totalTokens=275 input=200 cacheRead=50 output=25 cacheWrite=0) assistantMessages=2 hasUsage=true fallback=false overThreshold=false threshold=100000
 ```
 
 ### JSON 输出
@@ -47,14 +47,14 @@ session-a.jsonl: contextTokens=275 (input=200 cacheRead=50 output=25 cacheWrite=
   "files": [
     {
       "path": "session-a.jsonl",
-      "contextTokens": 275,
-      "breakdown": {
-        "input": 200,
-        "cacheRead": 50,
-        "output": 25,
-        "cacheWrite": 0,
-        "totalTokens": 0
-      },
+        "contextTokens": 275,
+        "breakdown": {
+          "totalTokens": 275,
+          "input": 200,
+          "cacheRead": 50,
+          "output": 25,
+          "cacheWrite": 0
+        },
       "assistantMessages": 2,
       "hasUsage": true,
       "fallback": false,
@@ -73,10 +73,10 @@ session-a.jsonl: contextTokens=275 (input=200 cacheRead=50 output=25 cacheWrite=
 |---|---|
 | `path` | 传入的文件路径（原样回显） |
 | `contextTokens` | 按上文口径算出的上下文 token 数 |
-| `breakdown.input` / `cacheRead` / `output` / `cacheWrite` / `totalTokens` | 最后一条 assistant 的 `usage` 各字段原值（缺失记 0） |
+| `breakdown.input` / `cacheRead` / `output` / `cacheWrite` / `totalTokens` | 最后一条 assistant 的 `usage` 各字段原值（缺失记 0；回退求和时为 `input + cacheRead + cacheWrite + output`） |
 | `assistantMessages` | 文件里 assistant 消息条数 |
 | `hasUsage` | 最后一条 assistant 是否带有可用的 usage 字段 |
-| `fallback` | 是否回退使用了 `totalTokens` |
+| `fallback` | `totalTokens` 缺失，是否回退使用 `input + cacheRead + cacheWrite + output` |
 | `malformedLines` | 跳过的损坏行数 |
 | `emptyLines` | 跳过的空行数 |
 | `overThreshold` | `contextTokens > threshold` 时为 `true`；未提供 `--threshold` 时为 `null` |
@@ -98,7 +98,7 @@ session-a.jsonl: contextTokens=275 (input=200 cacheRead=50 output=25 cacheWrite=
 
 部署侧（不在本仓库）可以按以下思路使用本工具：
 
-1. 定时任务（例如每 12 小时）用 `--json` 运行本工具，传入需要关注的几个会话文件路径；
+1. 定时任务（例如每 8 小时）用 `--json` 运行本工具，传入需要关注的几个会话文件路径；
 2. 解析输出，对每个文件查看 `contextTokens`（或 `overThreshold`）；
 3. 若 `contextTokens` 超过阈值（例如 100000），由部署侧按自己的策略为该会话换新会话；
 4. 若进程退出码非 0，按部署侧告警流程处理（文件缺失/路径变化等），不要与「超阈值」混淆。

@@ -4,10 +4,10 @@
 //
 //   node tools/context-size.mjs <file> [<file>...] [--threshold <n>] [--json]
 //
-// Context size is defined as usage.input + usage.cacheRead + usage.output from
-// the LAST `type:"message"` record whose `message.role === "assistant"`.
-// Missing fields count as 0; if all three are absent but `totalTokens` exists,
-// `totalTokens` is used as a fallback. Session content is never printed.
+// Context size is defined as usage.totalTokens from the LAST `type:"message"`
+// record whose `message.role === "assistant"`. If totalTokens is missing, it
+// falls back to usage.input + usage.cacheRead + usage.cacheWrite + usage.output
+// (missing fields count as 0). Session content is never printed.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -52,20 +52,21 @@ function pickUsage(usage) {
     totalTokens: num(usage.totalTokens),
   };
 
-  const hasPrimary = isNumber(usage.input) || isNumber(usage.cacheRead) || isNumber(usage.output);
+  const hasPrimary = isNumber(usage.totalTokens);
+  const hasFallbackParts = [usage.input, usage.cacheRead, usage.cacheWrite, usage.output].some(isNumber);
   const hasAnyField = USAGE_FIELDS.some((key) => hasOwn(usage, key));
 
   if (hasPrimary) {
     return {
-      contextTokens: breakdown.input + breakdown.cacheRead + breakdown.output,
+      contextTokens: breakdown.totalTokens,
       breakdown,
       hasUsage: true,
       fallback: false,
     };
   }
-  if (isNumber(usage.totalTokens)) {
+  if (hasFallbackParts) {
     return {
-      contextTokens: breakdown.totalTokens,
+      contextTokens: breakdown.input + breakdown.cacheRead + breakdown.cacheWrite + breakdown.output,
       breakdown,
       hasUsage: true,
       fallback: true,
@@ -182,7 +183,8 @@ function usageText() {
     'Usage: node tools/context-size.mjs <file> [<file>...] [--threshold <n>] [--json]',
     '',
     'Reads pi session JSONL files (read-only) and reports the context size of',
-    'the last assistant message: usage.input + usage.cacheRead + usage.output.',
+    'the last assistant message: usage.totalTokens, falling back to',
+    'usage.input + usage.cacheRead + usage.cacheWrite + usage.output if totalTokens is missing.',
     'Session content is never printed.',
     '',
     'Options:',
@@ -237,12 +239,13 @@ export function run(argv, io = {
     for (const r of records) {
       const b = r.breakdown;
       const parts = [
+        `totalTokens=${b.totalTokens}`,
         `input=${b.input}`,
         `cacheRead=${b.cacheRead}`,
         `output=${b.output}`,
         `cacheWrite=${b.cacheWrite}`,
       ];
-      if (r.fallback) parts.push(`fallbackTotalTokens=${b.totalTokens}`);
+      if (r.fallback) parts.push('fallback=sum');
       let line = `${r.path}: contextTokens=${r.contextTokens} (${parts.join(' ')}) `
         + `assistantMessages=${r.assistantMessages} hasUsage=${r.hasUsage} fallback=${r.fallback}`;
       if (r.malformedLines) line += ` malformedLines=${r.malformedLines}`;

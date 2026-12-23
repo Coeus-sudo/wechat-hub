@@ -1,0 +1,69 @@
+{
+  "enabled": true,
+  "thresholdTokens": 100000,
+  "intervalHours": 8,
+  "keepRecentTokens": 20000,
+  "orcaBin": "REPLACE_WITH_ORCA_BIN",
+  "orcaDbPath": "REPLACE_WITH_ORCA_SESSION_DB",
+  "botName": "REPLACE_WITH_BOT_NAME",
+  "hubDir": "REPLACE_WITH_HUB_DIR",
+  "hubJsonPath": "",
+  "hubStatePath": "",
+  "statePath": "",
+  "logPath": "",
+  "lockPath": "",
+  "pauseFile": "",
+  "wechatAskPath": "",
+  "memoryFile": "REPLACE_WITH_MEMORY_MD_PATH",
+  "compact": {
+    "marker": "PATROL_COMPACT",
+    "stateFile": "",
+    "timeoutSec": 120,
+    "keepRecentTokens": 20000,
+    "verifyRatio": 0.6,
+    "pollIntervalMs": 2000,
+    "extensionPath": "REPLACE_WITH_SESSION_COMPACT_EXTENSION_PATH"
+  },
+  "memory": {
+    "enabled": true,
+    "timeoutSec": 180
+  },
+  "notify": {
+    "enabled": true,
+    "urgency": "normal",
+    "alertUrgency": "high"
+  },
+  "limits": {
+    "maxActionsPerRun": 1,
+    "maxConsecutiveFails": 3,
+    "minUptimeMs": 600000
+  },
+  "chats": {
+    "inbox": {
+      "label": "收信箱",
+      "enabled": true
+    },
+    "mailbox": {
+      "label": "发信箱",
+      "enabled": true
+    },
+    "home": {
+      "label": "主聊天",
+      "enabled": true
+    }
+  },
+  "rotate": {
+    "enabled": false,
+    "maxCompactFailures": 1,
+    "backupFormat": "hub.json.bak-yyyyMMdd-HHmmss",
+    "newChatTitle": "微信中台 / {label}（{stamp}）",
+    "cleanTitleFormat": "{label}（{stamp}）",
+    "hubStartWaitMs": 45000,
+    "statusPollMs": 2000,
+    "chatsPollTimeoutMs": 15000,
+    "startCommand": "node wechat-hub.mjs",
+    "supervisorPausePath": "",
+    "watchdogPausePath": "",
+    "mailboxEnvFile": ""
+  }
+}

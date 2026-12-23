@@ -1,0 +1,286 @@
+# 会话上下文巡检（`session-patrol.mjs`，Issue #4）
+
+一个**独立进程**的巡检器：量三个 Orca 会话的上下文用量，超阈值时**优先压缩**（pi compaction），
+压缩连续失败才可能退回「换新会话」（**默认关闭**，需部署时显式打开）。它不改中台代码、不进
+`wechat-hub.mjs`，只读 Orca 会话库/会话文件与中台状态文件。
+
+## 0. 主人决定（最高优先级）
+
+- 2026-12-23 16:10：「三个窗口规则一样，都要有压缩功能」。
+- 2026-12-23 16:22–16:25 微信原话：「谁让你换成新的了」「我只用旧的，不能新开窗口」「只压缩，不开新窗口」。
+  → **分支①（压缩）是主线且默认唯一启用**；分支②（换新会话）只是配置里默认关闭的退路。
+- 2026-12-23 16:41：「已开票的都做」→ 分支②按设计报告 §4 剧本**实现并测到**，但 `rotate.enabled`
+  默认 `false`，是否打开由主人部署时决定。
+
+## 1. 运行模式
+
+| 参数 | 行为 |
+|---|---|
+| `--due`（默认） | 读 `session-patrol-state.json` 的 `lastCheckAt`，距上次 ≥ `intervalHours` 才跑一轮，跑完退出。**冻结为单次执行**（不 sleep 循环）：由 `hub-supervisor.ps1` 每 180s 拉起一次，天然常驻（调度归 WP-D）。 |
+| `--once` | 立即跑一轮后退出（手动验收/排障）。 |
+| `--dry-run` | 只量只打印判定：**零写盘零副作用**（不发 `orca agent send`、不写记忆、不发微信、不占锁、不写 state/log）。 |
+| `--check-only` | 供 Orca automation 的 `--precheck` 用：超阈值且没有跳过条件 → `exit 0`；否则 `exit 1`（内部错误 `2`）。同样零副作用。 |
+| `--only <inbox\|mailbox\|home>` | 只处理一个会话。 |
+| `--threshold <n>` | 临时覆盖阈值（不写回配置）。 |
+| `--config <path>` | 配置文件路径，默认脚本同目录的 `session-patrol.json`。 |
+| `--help` | 帮助。 |
+
+退出码：`0` 正常 / `1` 压缩失败或 `--check-only` 不满足 / `2` 内部错误。
+
+三个会话（同一套规则、同一阈值、同一间隔）：
+
+| 键 | 会话 | id 来源 |
+|---|---|---|
+| `inbox` | 收信箱 | `hub.json` → `inbound.dispatch.chatId` |
+| `mailbox` | 发信箱 | `hub.json` → `gatewayChatId` |
+| `home` | 主聊天 | **每轮现查** `orca bot chats --bot <botName> --json` 的 `home:true`，绝不落配置 |
+
+任一 id 解析不出来 → 该会话跳过（`chat_unresolved` / `home_not_found`）；`hub.json` 或 `bot chats`
+读不到 → **整轮跳过**（`resolve_chats`），绝不猜 id。
+
+## 2. 配置项（`session-patrol.json`）
+
+配置文件放**部署目录**（与 `hub.json` 同目录），**不进仓库**；仓库只有
+`examples/session-patrol.example.json`（全占位）。
+
+未知键只记 `config_error reason=unknown_key`，不中断；非法值退回默认并记 `config_error`（与中台同风格）。
+
+| 键 | 默认 | 含义 |
+|---|---|---|
+| `enabled` | `true` | 总开关；`false` = 每轮只记 noop |
+| `thresholdTokens` | `100000` | 阈值（严格大于才算超） |
+| `intervalHours` | `8` | 巡检间隔（`--due` 用） |
+| `keepRecentTokens` | `20000` | 压缩后保留的最近 token（随标记下发，供扩展比对） |
+| `orcaBin` | `orca` | Orca CLI（可写绝对路径或 `ORCA_BIN` 环境变量） |
+| `orcaDbPath` | 空 = `%APPDATA%\orca\agent-session-domain.db`（或 `ORCA_USER_DATA_PATH`） | Orca 会话库（只读） |
+| `botName` | 空（优先取 `hub.json.inbound.dispatch.botName`） | 微信总机 bot 名 |
+| `hubDir` | 配置文件所在目录 | 中台部署目录 |
+| `hubJsonPath` | `<hubDir>/hub.json` | 中台配置（只读，分支② 才写白名单两键） |
+| `hubStatePath` | `<hubDir>/hub-state.json` | 中台状态（只读） |
+| `statePath` | `<hubDir>/session-patrol-state.json` | 巡检自己的状态（本程序写） |
+| `logPath` | `<hubDir>/session-patrol-log.jsonl` | 审计日志（append-only，> 512KB 轮转 `.1`） |
+| `lockPath` | `<hubDir>/session-patrol.lock` | 单实例锁（pid 存活判定） |
+| `pauseFile` | `<hubDir>/session-patrol.pause` | 存在即整轮跳过 |
+| `wechatAskPath` | `<hubDir>/wechat-ask.ps1` | 唯一合法通知入口 |
+| `memoryFile` | 空 | `MEMORY.md` 路径；**动前必须能写记忆**，为空则不动作（`memory_unconfigured`） |
+| `compact.marker` | `PATROL_COMPACT` | 触发标记（正文首行前缀） |
+| `compact.stateFile` | `<hubDir>/session-compact-state.json` | **只由扩展写**，巡检只读 |
+| `compact.timeoutSec` | `120` | 等待扩展写回结果的超时 |
+| `compact.keepRecentTokens` | `20000` | 标记里下发的保留量 |
+| `compact.verifyRatio` | `0.6` | `usageVerified` 算式里的回落比例 |
+| `compact.pollIntervalMs` | `2000` | 轮询状态文件间隔 |
+| `compact.extensionPath` | 空 | 可选：扩展文件路径；配了且文件不存在 → 直接按「扩展未装载」处理（不往会话里发标记） |
+| `memory.enabled` | `true` | 动前写记忆开关 |
+| `memory.timeoutSec` | `180` | 等 MEMORY.md 出现变化的超时 |
+| `notify.enabled` | `true` | 是否发微信 |
+| `notify.urgency` | `normal` | 成功通知的 `-Urgency` |
+| `notify.alertUrgency` | `high` | 失败/熔断/换新会话失败的 `-Urgency` |
+| `limits.maxActionsPerRun` | `1` | 单轮最多动作几个会话（其余标 `pending` 下轮） |
+| `limits.maxConsecutiveFails` | `3` | 连续失败上限 → 熔断文件 + high 告警 |
+| `limits.minUptimeMs` | `600000` | 中台启动后多少毫秒内不动手（10 分钟） |
+| `chats.inbox/mailbox/home.enabled` | `true` | 每会话灰度开关（`label` 可改显示名） |
+| `rotate.enabled` | **`false`** | 分支② 换新会话总开关（**默认关**，部署时由主人决定） |
+| `rotate.maxCompactFailures` | `1` | 分支①连续失败几次才允许进分支② |
+| `rotate.backupFormat` | `hub.json.bak-yyyyMMdd-HHmmss` | 改 `hub.json` 前的备份名 |
+| `rotate.newChatTitle` | `微信中台 / {label}（{stamp}）` | 新会话标题模板 |
+| `rotate.cleanTitleFormat` | `{label}（{stamp}）` | 备用标题模板 |
+| `rotate.hubStartWaitMs` | `45000` | 拉起中台后等 `status` 就绪的上限 |
+| `rotate.statusPollMs` | `2000` | 轮询中台状态间隔 |
+| `rotate.chatsPollTimeoutMs` | `15000` | 建新会话后按差集找新 id 的上限 |
+| `rotate.startCommand` | `node wechat-hub.mjs` | `orca terminal create --command` 的内容 |
+| `rotate.supervisorPausePath` | `<hubDir>/supervisor.pause` | 暂停 supervisor 的开关 |
+| `rotate.watchdogPausePath` | `<hubDir>/watchdog.pause` | 暂停 watchdog 的开关 |
+| `rotate.mailboxEnvFile` | `<hubDir>/mailbox-direct.env` | 发信箱换会话后写 `MAILBOX_DIRECT_SESSION_ID`（env 注入，**绝不改 `.mjs` 硬编码**） |
+
+派生路径（不进配置）：熔断文件 `<statePath 同目录>/session-patrol.circuit`。
+
+## 3. 用量口径（R7 已实测）
+
+1. 只读打开 Orca 会话库（`node:sqlite` `DatabaseSync({readOnly:true})`）：
+   `SELECT record_json FROM agent_session_records WHERE session_id = ?`
+2. 取 `record_json.providerHandleChain.at(-1).handle.nativeId`（必须是 `.jsonl` 且 `agent === 'pi'`）。
+3. 读 pi session jsonl，**只认最后一条** `type:"message" && role:"assistant"` 的 `usage`
+   （压缩后上下文会被重置，**绝不能累加**）。
+4. `tokens = usage.totalTokens`；缺失时用 `input + cacheRead + cacheWrite + output`；
+   都拿不到（`hasUsage=false`）→ 该会话跳过（`skip_reason=usage_unknown`）。
+
+**R7 结论（2026-12-23 本机实测，qwen-token-plan 模型）**：
+`usage` 键为 `input/output/cacheRead/cacheWrite/reasoning/totalTokens/cost`；
+`totalTokens` **存在**且等于四项之和；`cacheWrite` **恒为 0**（所以旧读数没有偏小问题）。
+新建的 Home 会话可能还没有 pi 会话文件 → `native_id_untrusted` → `hasUsage=false` → 跳过（R8）。
+
+## 4. 触发压缩（跨模块契约，逐字冻结）
+
+巡检用 `orca agent send <chatId> '<标记>' --json` 投递，正文**恰好一行**：
+
+```
+PATROL_COMPACT {"runId":"r-<ts>-<rand>","requestedAt":"<ISO8601>","keepRecentTokens":20000}
+```
+
+`marker` 取 `compact.marker`；`requestedAt` 必须与巡检本轮记录一致。扩展（WP-B
+`examples/pi-extension/session-compact.ts`，部署到 `~/.pi/agent/extensions/`）在 `input` 事件里拦下，
+调 `ctx.compact()`，然后写 `session-compact-state.json`。
+
+### 4.1 `session-compact-state.json` schema（扩展写、巡检只读）
+
+```jsonc
+{
+  "lastRequest": {
+    "runId": "r-...", "chatId": "...", "chatLabel": "收信箱",
+    "marker": "PATROL_COMPACT", "requestedAt": "ISO",
+    "outcome": "success|failed|timeout|unknown",
+    "tokensBefore": 0, "tokensAfter": 0,
+    "usageVerified": false,
+    "error": ""
+  }
+}
+```
+
+### 4.2 本轮结果匹配（幂等）
+
+每 `compact.pollIntervalMs` 读一次状态文件，**`runId` 与 `requestedAt` 都等于本次发起值**才算本轮结果
+（防止上一轮/别人的请求被误认）。`unknown` / `pending` 是中间态，继续等；到 `compact.timeoutSec`
+仍无 `success|failed` → `outcome=timeout`。`chatId` 仅作审计（状态文件三会话共用）：不一致时记
+`state_chat_mismatch` 并继续等，不采用别人的结果。
+
+### 4.3 成功判据（WP-B 实测修订，2026-12-23）
+
+**压缩刚结束时 pi 的 `getContextUsage()` 返回 `tokens:null`**，扩展只能先写
+`outcome=success` + `tokensAfter=estimatedTokensAfter` + `usageVerified=false`。因此：
+
+成功 = `outcome==="success"` **且**满足其一：
+
+- (a) `usageVerified === true`（扩展之后用真实用量补写）；或
+- (b) pi session jsonl 中**本次 `requestedAt` 之后**新增了 `type:"compaction"` 条目
+  （判定：compaction 自带时间戳 ≥ `requestedAt`；没有时间戳时用行号 ≥ 请求前的行数）。
+
+`usageVerified=false`（未复核）但 (b) 成立 → **算成功**：巡检 state 记
+`{lastOutcome:"success", usageVerified:false, pendingVerify:true}`，**不告警、不进分支②**，
+通知文案写「约 N（下一轮复核）」；下一轮巡检按 jsonl 最后一条 assistant usage 复量，已回落则回填
+`usageVerified=true` 的审计日志（`verify_backfilled`）。
+
+状态说 `success` 但 (a)(b) 都不成立（或会话文件读不到）→ **不能当成功**：记
+`compact_unconfirmed` + `success_unconfirmed`，发 high 告警并停手，**不进分支②**、不累加失败计数。
+
+`outcome=failed`（含扩展报 `session_busy` 等）→ 失败；`timeout`/`unknown`（含扩展自超时
+`extension_timeout`）→ 失败。只有失败才可能进分支②。
+
+## 5. 跳过条件（任一命中即整轮跳过；数据源不可读也跳过）
+
+| # | 条件 | 数据源（只读） | 判定 |
+|---|---|---|---|
+| S1 | 有进行中的事项 | `orca bot item list --bot <bot> --json` | `wait != null && status ∉ {done,cancelled,closed}`（枚举未验证的降级式，另记 `item_status_unverified` 审计日志，不阻断） |
+| S2 | 会话正在跑 | `orca agent list --json` | 三个 chat id 任一命中 `orcaSessionId` 且 `state ∈ {working, waiting}` |
+| S3 | 有在跑的 worker | `orca orchestration worker-list --json` | 任意 `outcome === "in_progress"`（`liveness=exited` 不算；可用 `ORCA_DISPATCH_ID` 排除自己） |
+| S4 | 中台在忙 | `hub-state.json` | `inbound.pendingDispatch > 0` |
+| S5 | 中台刚重启 | `hub-state.json.startedAt` | `now - startedAt < limits.minUptimeMs`（默认 10 分钟） |
+| S6 | 当天已处理过 | `session-patrol-state.json` | 该会话 `lastActionAt` 与今天同日 → **只跳过该会话** |
+| S7 | 全局暂停 | `pauseFile` | 文件存在即整轮跳过（`paused`） |
+| — | 熔断 | `<statePath 同目录>/session-patrol.circuit` | 存在即只记 noop（`circuit_open`） |
+| — | 用量未知 | pi session jsonl | `hasUsage=false` → 跳过该会话（`usage_*`） |
+
+fail-safe 总则：**数据源读不到一律跳过，绝不猜**。
+
+> 节拍：`--due` 每跑完一轮（含被跳过、noop）都会把 `lastCheckAt` 推进到当前时间，
+> 也就是「8 小时一拍」；需要立刻再试时用 `--once`（不会改 `lastCheckAt` 的语义，只补跑一轮）。
+
+## 6. 动作序列（分支① 压缩）
+
+1. **动前写记忆**：备份 `MEMORY.md` → `MEMORY.md.bak-yyyyMMdd-HHmmss`，用固定维护提示让该会话把长期要点
+   追加进 `MEMORY.md`（`orca agent send` + 尽力 `orca agent wait`），并**校验文件确有变化**（sha256 比对）。
+   失败 → 中止本轮 + high 告警（不压缩）。
+2. 发标记（上面 §4）。
+3. 轮询 `session-compact-state.json` 判定（§4.2/4.3）。
+4. 成功 → 复量 jsonl 口径做审计比对（仅告警日志 `verify_mismatch`，不改变结论）→ 写 state → 发微信。
+5. 失败/超时 → 记日志 + high 告警 + 停手；**不改 `hub.json`、不新建会话**。
+
+## 7. 分支② 换新会话（`rotate.enabled`，默认 false）
+
+**只有**分支①返回 `failed` / `timeout` / `unknown`（含扩展未装载）**连续** `rotate.maxCompactFailures`
+次（默认 1）才进入。记忆写入失败、标记投递失败、会话 id 解析失败、`success_unconfirmed` 都**不会**进分支②。
+
+剧本（设计报告 §4）：
+
+1. 备份 `hub.json` → `hub.json.bak-yyyyMMdd-HHmmss`（收到 `backup` 失败即停）。
+2. 建新会话：`orca orchestration send --to bot:<bot> --type question --chat new --subject <标题>
+   --body-file <临时 intro>`（intro 带来源会话 + 旧会话已归档 + 要点在 MEMORY.md + 无需动作）；
+   用 `orca bot chats` **前后差集**找新 id（≤ `chatsPollTimeoutMs`）。Home 用 `orca bot new-chat`
+   并对 `home:true && id != 旧` 轮询。
+3. **只写白名单两键**：收信箱 `inbound.dispatch.chatId`、发信箱 `gatewayChatId`（原子写 + 读回自检）；
+   Home 不改 `hub.json`。
+4. 暂停两层守护（`supervisor.pause`、`watchdog.pause`）→ 停中台（`orca terminal close` + 兜底 kill pid）
+   → `orca terminal create --worktree <hub.json.orcaWorktree> --title <oraTerminalTitle>
+   --command "node wechat-hub.mjs" --keep-open` → 轮询 `status` 三判据（pid 变新 / `inbound.mode=live` /
+   `consecutiveFailures=0`）→ 恢复守护（先删 watchdog 再删 supervisor）。
+5. 发信箱：写 `rotate.mailboxEnvFile` = `MAILBOX_DIRECT_SESSION_ID=<新 id>`。**巡检绝不改
+   `mailbox-direct.mjs`**（部署侧由 supervisor 用该 env 拉起——归 WP-D，见 §11 遗留）。
+6. 成功 → state `lastOutcome=rotated` + 微信通知（旧会话未关闭、可查、请回「测试」）。
+7. **任一步失败 → 回滚**：`hub.json` 还原备份 → 清两层 pause → 中台没起来就尽力拉起 → high 告警。
+   新会话不删（留着无害），不继续换下一个会话。
+
+## 8. 安全保护
+
+- `limits.maxActionsPerRun`（默认 1）：单轮最多动 1 个会话，其余写 state `pending:true` 留待下轮。
+- 熔断：连续 `limits.maxConsecutiveFails`（默认 3）次失败 → 写 `session-patrol.circuit` + high 告警；
+  之后每轮只记 noop，直到**人工删除熔断文件**。
+- 日志脱敏：会话 id 只写 `hash8` 短哈希 + 标签；不写 chat GUID、不写本机绝对路径（备份只写 basename）、
+  不写正文/token/凭据；所有串过 `safeStr`（限长 + 去控制符）。日志 append-only，> 512KB 轮转 `.1`。
+- 公开仓零私密：本文件与示例配置只有 `REPLACE_WITH_*` 占位，不含真实 GUID / 本机路径 / token。
+- 通知只走 `wechat-ask.ps1 -Text ... -Why ... [-Urgency high]`；**禁止**直调 `wechat-send.ps1`、禁写 outbox、
+  禁止只在 Orca 聊天里问主人（`AGENTS.md`）。
+
+## 9. 验收 / 手动触发
+
+```bash
+# ① 只量不写（对真实部署安全，只做只读 orca 查询与文件读）
+node session-patrol.mjs --dry-run --config <部署目录>/session-patrol.json
+#   期望：每个会话一行 `dry-run <key> ... tokens=<n> threshold=<n> decision=ok|compact`
+
+# ② 只测一个会话、把阈值压到 1（真会压缩，会写记忆、发微信）
+node session-patrol.mjs --once --threshold 1 --only inbox --config <部署目录>/session-patrol.json
+
+# ③ 未超阈值什么都不做：stdout 只有 noop，日志里没有任何 action 事件
+node session-patrol.mjs --once --config <部署目录>/session-patrol.json
+
+# ④ 供 automation --precheck
+node session-patrol.mjs --check-only --config <部署目录>/session-patrol.json   # exit 0 = 该跑
+```
+
+压缩成功后应看到：`session-compact-state.json` 的 `lastRequest.outcome=success`；
+`session-patrol-log.jsonl` 有 `compact_request` / `compact_success`（可能带 `pendingVerify:true`）；
+`session-patrol-state.json` 该会话 `lastOutcome=success`；`MEMORY.md` 追加了要点且有 `.bak-*`；
+主人微信收到一条「已按只压缩方式处理」。
+
+## 10. 回滚
+
+1. **停巡检**：创建 `pauseFile`（`session-patrol.pause`）→ 之后每轮只记 noop。
+2. **恢复 MEMORY.md**：`MEMORY.md` 旁边有 `MEMORY.md.bak-yyyyMMdd-HHmmss`，需要时可覆盖回去。
+3. **恢复 hub.json（只与分支②有关）**：`hub.json.bak-yyyyMMdd-HHmmss` 复制回 `hub.json`，然后重启中台。
+4. **解除熔断**：删除 `session-patrol.circuit`。
+5. **清状态**：删除 `session-patrol-state.json`（下次当作从未处理过）；审计日志保留。
+6. **换新会话回退**：把旧 chat id 写回 `hub.json` 的 `inbound.dispatch.chatId` / `gatewayChatId` 并重启中台；
+   旧会话本来就未关闭（`orca bot chats --all` 可查）；`mailbox-direct.env` 里的 id 一并改回。
+
+## 11. 遗留 / 未验证点
+
+1. **`orca orchestration send --chat new --json` 是否直接回传新 chat id**：未验证（不依赖）：实现用
+   `bot chats` 前后差集找新 id。`orca bot new-chat` 是**隐藏子命令**（`orca bot --help` 不列，2026-12-23 实测存在），
+   帮助里写 *"Run from a bot's Home Chat it starts that bot's, once its owner asks"* —— 用 `--bot <name>`
+   从外部调用时由原型脚本实跑成功过（2026-12-23 16:17），但**自动化前建议在部署侧手验一次不弹卡片**。
+2. **`orca bot item list` 的 status 全枚举**：只观察到 `planned`，故 S1 用降级式
+   （`wait != null && status ∉ {done,cancelled,closed}`），并记 `item_status_unverified`（不阻断）。
+3. **`orca agent wait` 的 requestId 回执形状**：未逐字段验证，实现里"尽力提取"，取不到就只靠
+   MEMORY.md 变化校验（仍满足"确有变化才继续"）。
+4. **分支② 中台重启剧本**：`orca terminal close` + `terminal create --worktree` 需要在部署侧
+   用真 `hub.json.orcaWorktree` / `orcaTerminalTitle` 验证；本仓库测试只用 fake io 覆盖了步骤与回滚。
+5. **`mailbox-direct.env` 的消费方归 WP-D**：`hub-supervisor.ps1` 需要读该 env 文件并用
+   `MAILBOX_DIRECT_SESSION_ID` 拉起 `mailbox-direct.mjs`；本 WP 只写文件 + 记日志。
+6. **pi 扩展的部署**（`~/.pi/agent/extensions/session-compact.ts`）归 WP-B/部署步骤；
+   本文件只按契约投递与轮询。
+7. **压缩成本**：一次压缩 = 一次大输入摘要调用（10 万+ token 时按百万级输入计费），首轮建议只开一个会话。
+
+## 12. 调度落点（归 WP-D）
+
+`hub-supervisor.ps1` 每 180s 保证 `session-patrol.mjs --due` 有一个实例（本程序的 `lockPath` 保证
+单实例）；`--due` 自己按 `lastCheckAt + intervalHours` 决定是否真跑。可选冗余：Orca automation
+`0 */8 * * *` + `--precheck` 指向同一个 `--check-only`（不需要动手时 0 token）。

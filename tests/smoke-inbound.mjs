@@ -6,8 +6,10 @@
 //
 // No network, no Orca, no real account: everything runs against the generated stub
 // adapter under os.tmpdir() (see tests/helpers.mjs).
+import fs from 'node:fs';
+import path from 'node:path';
 import {
-  mkTmpContext, cleanup, installFakeOrca, readOrcaCalls, argValue, seedLiveInboundState,
+  ROOT, mkTmpContext, cleanup, installFakeOrca, readOrcaCalls, argValue, seedLiveInboundState,
   startHub, stopHub, waitFor, readJsonl, logEvents, makeChecker, appendOutboxRow,
   TEST_ACCOUNT_USER, TEST_CHAT_ID, TEST_BOT_NAME, sleep,
 } from './helpers.mjs';
@@ -32,6 +34,35 @@ function inboxActions(ctx, messageId) {
 }
 
 try {
+  // --------------------------------------------- 0) id-consuming action contract
+  // QA 变异测试发现：把 download_failed 从 ID_CONSUMING_ACTIONS 删掉，整跑仍然绿（received 也会消耗同一个 id）。
+  // 这里对**集合本身**做直接断言：文档/冻结列出的每个消耗型 action 都必须在里，且 dropped/duplicate 必须不在。
+  // 集合没有导出（wechat-hub.mjs 一 import 就会跑 daemon），所以直接从源码文本里取这个 Set 字面量。
+  {
+    const src = fs.readFileSync(path.join(ROOT, 'wechat-hub.mjs'), 'utf8');
+    const m = /const ID_CONSUMING_ACTIONS = new Set\(\[([\s\S]*?)\]\)/.exec(src);
+    const members = new Set(
+      (m ? m[1] : '')
+        .replace(/\/\/[^\n]*/g, '')                       // 去掉行注释
+        .split(',')
+        .map((x) => x.trim().replace(/^['"]|['"]$/g, ''))
+        .filter(Boolean),
+    );
+    const required = [
+      'received', 'dispatching', 'dispatched', 'dispatch_failed',
+      'executing', 'executed', 'executed_failed', 'executed_unknown',
+      'download_failed',
+    ];
+    const missing = required.filter((a) => !members.has(a));
+    check(m !== null && missing.length === 0,
+      'ID_CONSUMING_ACTIONS contains every documented consuming action',
+      missing.length ? `missing=${missing.join(',')}` : `members=${[...members].join(',')}`);
+    const forbidden = ['dropped', 'duplicate'].filter((a) => members.has(a));
+    check(m !== null && forbidden.length === 0,
+      'ID_CONSUMING_ACTIONS never contains non-consuming actions (dropped/duplicate)',
+      forbidden.length ? `unexpected=${forbidden.join(',')}` : '');
+  }
+
   // ---------------------------------------------------------------- 1) e2e
   {
     const ctx = newCtx({ inbound: true, ackDelayMs: 600000 });

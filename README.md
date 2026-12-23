@@ -164,7 +164,7 @@ powershell -ExecutionPolicy Bypass -File .\deploy\install-startup.ps1
 - **信任锚点**：`apiJsPath` 必须等于 `WECHAT_HUB_API_JS` 的真实路径；`accountFile` 必须落在 `WECHAT_HUB_ACCOUNT_DIR` 下，避免配置被改后读取任意文件或加载任意模块。
 - **凭据不落盘**：日志、状态、告警里不出现 token / typing_ticket / context_token / from_user_id / 账号 userId 原值；`inbox.jsonl` 的 live 行会含消息原文（需要你自己限制目录权限与轮转）。
 - **原文临时文件**：`BODY_DIR` 下的 `body-*.txt` 在启动时全量清扫、转发结束即删。
-- **指令与媒体**：命中指令只做「入队一条消息 / 写提醒表 / 读快照」；`/发图` 只能发 `media.allowDirs` 里的图片（realpath + 扩展名 + 大小四重校验）；媒体路径只出现在出站首行与分派正文临时文件里，`inbox.jsonl`/日志只有 basename + bytes。
+- **指令与媒体**：命中指令只做「入队一条消息 / 写提醒表 / 读快照」；`/发图` 只能发 `media.allowDirs` 里的图片（realpath 白名单 + 扩展名 + 大小，条数固定 1）。媒体路径只出现在出站首行与分派正文临时文件里；`inbox.jsonl` 只记 `{kind, count}`（**连 basename 都不记**），`hub-log.jsonl` 与下载失败审计行只有 basename + bytes + kind。
 - **A2 不是认证边界**：`event.source` 恒为 `rpc`，`orca agent send` 能伪造原始文本；需要认证或读本机文件的能力只在 A1（唯一详述：[docs/security.md](docs/security.md) §5.1）。
 
 完整威胁模型与运维建议（含日志轮转、`blocked` 人工闸、`given_up` 处理）见 **[docs/security.md](docs/security.md)** 与 [docs/protocol.md](docs/protocol.md)。

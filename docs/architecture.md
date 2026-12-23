@@ -88,7 +88,7 @@ watchdog.mjs （每 30s 一轮，独立于 Orca）
 2. 每批消息做固定 9 项校验：`message id → 非 bot 回显 → message_state ∈ {0,2} → 非群 → from_user_id === 账号 userId → to_user_id（默认仅观测）→ 有文本或图片 → 长度 ≤ maxInboundChars（仅文本）→ 幂等`。
 3. 启动/停机后的第一轮若命中 baseline 判据（state 缺失/损坏、mode 非 live、停机超过 `maxGapMs`、`forceBaseline`），进入 **baseline**：只把历史消息写进 `inbox-archive.jsonl`（预览截断，不执行），达到 `maxBaselineRounds`/`maxBaselineMessages` 任一上限则进入 `blocked` 人工闸（P0 告警，不自动解除）。
 4. baseline 干净清空后转 `live`；积压条数 >0 且 `dispatchMode:"live"` 且 `notifyArchivedOnBaseline:true` 时，经 outbox 发一条 P1 提示（仅条数与时间范围）。
-5. `live` 阶段：消息先写 `inbox.jsonl`（`received`）；**命中指令前缀**的走本地指令路由（§7，不 spawn、0 token），其余再串行分发（同一时间一个分发）： 
+5. `live` 阶段：消息先写 `inbox.jsonl`（`received`）；**命中指令前缀**的走本地指令路由（§7，不 spawn、0 token），其余再串行分发（同一时间一个分发）：
    - 写临时正文文件（`BODY_DIR/body-<id>.txt`）；
    - 调 `orca orchestration send --from <handle> --to bot:<name> --chat <guid> --subject ... --body-file ... --json`；
    - 成功写 `dispatched`，失败写 `dispatch_failed`（不自动重试，避免重复执行）；`dispatching` 无终态就崩溃的，重启后记 `inbound_dispatch_unknown` + P0，不自动重投。

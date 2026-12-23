@@ -446,8 +446,10 @@ export function classify(text, cwd, config) {
 // 为什么不用 `-Body <正文>`：PowerShell 会把「形如参数名的正文」（如 `-Origin`）当成开关，
 // `-Body -Origin` 直接绑定失败。所以**永远走文件**：正文写进 os.tmpdir() 下的独占临时文件，
 // 再传 `-BodyFile <临时文件>`（wechat-send.ps1 本来就支持，且会自行去 BOM）。
-// 口径：随机名 + 'wx'（独占创建，已存在就换名）+ mode 0o600（仅本进程/当前用户可读）；
-//       调用方必须在 spawn 结束（成功/失败/超时）后删掉它，磁盘上不留正文。
+// 口径：随机名 + 'wx'（独占创建，已存在就换名）+ mode 0o600。
+//   0o600 的可读性保证只在 POSIX 成立（mode 位被强制执行）；Windows 上 Node 的 mode 位不生效
+//   （实测 stat 仍是 0666），隔离依赖 %TEMP% 本身的 per-user ACL —— 本扩展不做额外的 DACL 设置。
+//   调用方必须在 spawn 结束（成功/失败/超时）后删掉它，磁盘上不留正文。
 export const BODY_FILE_PREFIX = 'wechat-hub-ext-body-'
 export const BODY_FILE_TMP_RE = /^wechat-hub-ext-body-[0-9a-f]{16}\.tmp$/
 

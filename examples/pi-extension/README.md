@@ -84,7 +84,10 @@ PowerShell 会把「形如参数名的正文」当成开关：`-Body -Origin` �
 本扩展**永远走文件**（不在「以 `-` 开头时才切换」，避免两条行为不一致的路径）：
 
 1. 把正文写进 `os.tmpdir()` 下的**独占临时文件**：文件名 `wechat-hub-ext-body-<16 位随机 hex>.tmp`，
-   用 `wx`（`O_CREAT|O_EXCL`）创建 —— 名字撞了就换名，绝不覆盖已有文件；权限 `0o600`（仅当前用户可读）。
+   用 `wx`（`O_CREAT|O_EXCL`）创建 —— 名字撞了就换名，绝不覆盖已有文件；权限请求 `0o600`
+   （**POSIX** 上即「仅当前用户可读」；**Windows 上 Node 的 mode 位不生效**（实测 `stat` 是 `0666`），
+   隔离靠 `%TEMP%` 的 per-user ACL —— 扩展不做额外 DACL 设置。多用户共享终端或 `%TEMP%` 被放宽时，
+   请自行收紧临时目录 ACL，或改用 A1 发）。
 2. spawn `wechat-send.ps1 … -BodyFile <该文件>`；`wechat-send.ps1` 读文件时会自行去 BOM。
 3. **无论成功、非 0 退出、超时还是 spawn 失败，结束后立刻删除该临时文件**（Windows 上被杀掉时文件
    可能短暂被占用，会重试几次），磁盘上不留正文。
@@ -258,7 +261,8 @@ npm run test:ext
   （出站闸门、限流、去重仍由中台负责）。
 - 正文以「像 PowerShell 参数名」的 `-词` 开头（如 `/发 -Origin gateway`、`/发 --help`）**可以正常发送**，
   因为正文走 `-BodyFile`（见上「正文一律走 `-BodyFile`」）。唯一代价是正文会短暂落在 `os.tmpdir()`
-  的临时文件里（独占创建、仅当前用户可读、spawn 结束即删）；若本机 tmp 目录不可信，请改用 A1 发。
+  的临时文件里（独占创建、spawn 结束即删；POSIX 上 `0o600` 仅当前用户可读，Windows 上靠 `%TEMP%` 的
+  per-user ACL）；若本机 tmp 目录不可信，请改用 A1 发。
 
 ## 什么时候该改用 A1
 

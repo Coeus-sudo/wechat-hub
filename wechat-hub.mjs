@@ -16,6 +16,12 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { attemptSendMedia, validateSendPath, downloadInboundMedia, sweepMediaDir, inboundDirOf } from './media.mjs';
+import {
+  COMMAND_TABLE, parseCommand, parseRemindTime, splitRemindArgs, formatUsage, loadCommands,
+} from './commands.mjs';
+import {
+  loadReminders, saveReminders, dueReminders, upsertReminder, cleanReminders, pendingCount, emptyReminders,
+} from './reminders.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_CONFIG_PATH = path.join(SCRIPT_DIR, 'hub.json');
@@ -129,6 +135,10 @@ const CFG = {
   orcaWorktree: '',
   orcaTerminalTitle: '微信中台',
   gatewayChatId: '',
+  // WP3：指令集与提醒表（路径默认脚本同目录；deploy 侧文件不进仓库）
+  commandsPath: path.join(SCRIPT_DIR, 'commands.json'),
+  remindersPath: path.join(SCRIPT_DIR, 'reminders.json'),
+  reminderRetainDays: 7,
   // P1：入站配置（loadConfig 会把 hub.json.inbound 浅合并进来；嵌套 dispatch 单独合并）
   inbound: { ...INBOUND_DEFAULTS, dispatch: { ...INBOUND_DEFAULTS.dispatch } },
   // WP1：媒体（hub.json.media 浅合并；env WECHAT_HUB_MEDIA_DIR 覆盖 dir）
@@ -1383,6 +1393,7 @@ function sweepInboundMediaDir() {
 
 async function tick() {
   sweepInboundMediaDir();
+  scanDueReminders();
   readNewLines();
   recoverStalePass(); // MX2：运行期也恢复 stale sending（排除自身在途）
   coalescePass();
@@ -1450,6 +1461,8 @@ const ALERTS = {
   // WP2（§1.3/#16）：入站媒体（图片）两条固定文案。无原文、无路径，只可能含 closed 枚举 reason。
   media_only_unsupported: { level: 'P2', title: '入站暂不支持这类媒体', body: () => '项目：微信中台\n类型：inbound_dropped/media_only_unsupported\n————————\n收到语音/文件/视频消息，入站目前只支持文字与图片，已丢弃。请改用文字或图片重发。' },
   media_download_failed: { level: 'P2', title: '图片没能收到', body: (v) => `项目：微信中台\n类型：inbound_media_download_failed\n————————\n收到一张图片但没能完成下载与落盘，已跳过（不重试、不重复下载）。原因：${safeStr(v.reason, 40)}\n如需要我看这张图，请重发一次。` },
+  executed_unknown: { level: 'P0', title: '指令执行结果未知', body: (v) => `项目：微信中台\n类型：command_executed_unknown\n————————\n消息 id：${safeStr(v.mid, 64)}\n进程在指令执行中途重启，无法确认这条指令是否已执行。按「不重复执行」原则不自动重跑，请人工核对（inbox.jsonl）。` },
+  command_failed: { level: 'P2', title: '指令没能执行', body: (v) => `项目：微信中台\n类型：command_failed\n————————\n指令：${safeStr(v.command, 20)}（原因：${safeStr(v.reason, 40)}）\n已按「不执行」处理；详情看 hub-log.jsonl 与 inbox.jsonl。` },
   no_handle: { level: 'P0', title: '中台没有 Orca 身份，入站指令无法转达', body: () => '项目：微信中台\n类型：inbound_no_handle\n————————\n入站消息已落盘，但中台进程没有可用的 Orca terminal handle，无法转交。\n处置：在 Orca 终端里重启中台，或人工查看 inbox.jsonl。' },
   no_bot: { level: 'P0', title: '入站转发目标 bot 未配置', body: () => '项目：微信中台\n类型：inbound_dispatch_no_bot\n————————\nhub.json 的 inbound.dispatch.botName 为空，入站消息无法转发。\n处置：填入接收方 bot 名后重启中台。' },
   no_chat: { level: 'P0', title: '入站转发目标未配置', body: () => '项目：微信中台\n类型：inbound_dispatch_no_chat\n————————\nhub.json 的 inbound.dispatch.chatId 为空或非法 GUID，入站消息无法转发。\n处置：填入固定 chat id 后重启中台。' },
@@ -1744,6 +1757,281 @@ function enqueueAck(mid) {
   logEvent({ event: 'inbound_ack_enqueued', refLen });
 }
 
+// ============================================================================
+// WP3 指令路由（A1）与提醒表
+//   命中指令 = 不 spawn、不投会话、0 token：
+//     received(带 command/commandId) → executing → executed | executed_failed
+//   未命中/注入头 → 原分发路径不变（received → dispatching → dispatched）。
+//   契约见 docs/protocol.md §3.10、docs/configuration.md §6/§7。
+// ============================================================================
+let COMMANDS = { ok: false, reason: 'not_loaded', triggers: ['/'], commands: {}, media: null, acl: { denyWhenBusy: true } };
+let REMINDERS = emptyReminders();
+let commandsApplied = false;
+
+// #2：读 commands.json（读不到/解析失败 → 指令全部按未命中处理，其余功能不受影响），
+// 并把 commands.json.media 的同名策略键覆盖到 CFG.media（只覆盖文件里真的出现的键）。
+function applyCommandsConfig() {
+  if (commandsApplied) return COMMANDS;
+  commandsApplied = true;
+  const res = loadCommands(CFG.commandsPath, (reason, detail) => {
+    logEvent({
+      event: 'config_error', id: null, reason: safeStr(reason, 40),
+      key: detail === undefined ? null : safeStr(String(detail), 40), source: 'commands.json',
+    });
+  });
+  COMMANDS = res;
+  if (res.ok && res.media) {
+    for (const k of ['allowDirs', 'maxBytes', 'allowedExt', 'maxItemsPerMessage']) {
+      if (res.media[k] !== undefined) CFG.media[k] = res.media[k];
+    }
+  }
+  logEvent({
+    event: 'commands_loaded', id: null, ok: res.ok, reason: res.reason,
+    enabled: Object.keys(res.commands || {}).filter((n) => res.commands[n].enabled),
+    triggers: (res.triggers || []).map((t) => safeStr(t, 20)),
+    mediaOverride: res.media ? Object.keys(res.media) : [],
+    denyWhenBusy: Boolean(res.acl && res.acl.denyWhenBusy),
+  });
+  // 文件不存在 = 新部署的正常状态（只记 commands_loaded）；解析失败才当 config_error
+  if (!res.ok && res.reason !== 'read_failed') {
+    logEvent({ event: 'config_error', id: null, reason: 'commands_parse_failed', detail: safeStr(res.reason, 20), source: 'commands.json' });
+  }
+  return COMMANDS;
+}
+
+function loadRemindersTable() {
+  const res = loadReminders(CFG.remindersPath, { maxTextChars: CFG.maxBodyChars });
+  REMINDERS = res.data;
+  // 文件不存在 = 新部署的正常状态；只有坏文件才留 config_error
+  if (!res.ok && res.reason !== 'read_failed') {
+    logEvent({ event: 'config_error', id: null, reason: `reminders_${res.reason || 'load_failed'}`, source: 'reminders.json' });
+  }
+  logEvent({ event: 'reminders_loaded', id: null, ok: res.ok, reason: res.reason, pending: pendingCount(REMINDERS), total: REMINDERS.reminders.length });
+  return REMINDERS;
+}
+
+// 「忙」：STOPPING / 入站 blocked 人工闸 / 分发队列已满或本批次接受后即满。
+// 注：冻结口径是「blocked / pendingDispatch >= maxPendingDispatch / STOPPING」。单靠 pendingDispatch
+// 达不到上限——轮询环路在 pendingDispatch 达到上限时就暂停 poll（背压），所以把「本批次已接受数」
+// 也算进来（语义：队列将满），否则 acl.denyWhenBusy 在真机上是死代码。
+function dispatchQueueBusy(acceptedThisBatch) {
+  if (STOPPING) return true;
+  if (CFG.inbound.enabled === true && INB_STATE.mode === 'blocked') return true;
+  const raw = Number(CFG.inbound.dispatch && CFG.inbound.dispatch.maxPendingDispatch);
+  const cap = (Number.isFinite(raw) && raw >= 1) ? Math.floor(raw) : 20;
+  if (pendingDispatch >= cap) return true;
+  if (pendingDispatch + (Number(acceptedThisBatch) || 0) >= cap) return true;
+  return false;
+}
+
+// 指令回复统一走 outbox（origin:"gateway" + ref:"inbound:<mid>"）：/发 的正文就是回复本身，
+// 用法/状态/忙 提示也走同一条通道，所以 20 秒兜底回执永远不需要（指令从不 spawn、不 scheduleAck）。
+function enqueueCommandReply(norm, cmd, body, opts) {
+  const mid = norm.messageId;
+  const o = opts || {};
+  appendOutbox(hubOutboundRow({
+    level: o.level || (cmd && cmd.level) || 'P2',
+    ref: ACK_REF_PREFIX + mid,
+    type: 'reply',
+    dedupeKey: o.dedupeKey || `wechat-inbound-reply:${mid}`,
+    title: o.title || '指令回复',
+    body,
+    origin: 'gateway',
+  }));
+}
+
+// /状态 只读快照：只输出计数与状态枚举，不含路径/chat id/原文。
+function statusSnapshotBody() {
+  let total = 0;
+  let queued = 0;
+  let sending = 0;
+  let givenUp = 0;
+  for (const m of msgs.values()) {
+    total += 1;
+    if (m.state === 'queued' || m.state === 'throttled' || m.state === 'retried') queued += 1;
+    else if (m.state === 'sending') sending += 1;
+    else if (m.state === 'given_up') givenUp += 1;
+  }
+  const allowDirs = Array.isArray(CFG.media.allowDirs) ? CFG.media.allowDirs.length : 0;
+  return [
+    '项目：微信中台',
+    '类型：command_status',
+    '————————',
+    `时间：${isoLocal()}`,
+    `入站：enabled=${CFG.inbound.enabled === true} mode=${safeStr(INB_STATE.mode || '-', 16)} pendingDispatch=${pendingDispatch} failures=${INB_STATE.consecutiveFailures || 0}`,
+    `出站：outbox=${total} queued=${queued} sending=${sending} given_up=${givenUp}`,
+    `提醒：pending=${pendingCount(REMINDERS)}`,
+    `媒体：入站保留 ${Number(CFG.media.retainDays) || 0} 天 / 发送白名单目录 ${allowDirs} 个`,
+  ].join('\n');
+}
+
+// 写类命令的忙闸（只读 /状态 不受限制）
+function busyDenied(ctx) {
+  const deny = !(COMMANDS.acl && COMMANDS.acl.denyWhenBusy === false);
+  if (!deny) return false;
+  if (!dispatchQueueBusy(ctx.accepted)) return false;
+  enqueueCommandReply(ctx.norm, ctx.cmd, '中台正忙，稍后再试。', { level: 'P2', title: '稍后再试' });
+  logEvent({ event: 'inbound_command_busy', id: safeStr(ctx.norm.messageId, 64), command: safeStr(ctx.cmd.command || '', 20) });
+  return true;
+}
+
+// 固定命令表 → 处理函数（由 COMMAND_TABLE[name].handler 索引；表外的名字不可能进来）
+const COMMAND_HANDLERS = {
+  send(ctx) {
+    if (busyDenied(ctx)) return { ok: false, reason: 'command_busy', replied: true };
+    enqueueCommandReply(ctx.norm, ctx.cmd, ctx.cmd.args, { level: ctx.cmd.level, title: '直达' });
+    return { ok: true };
+  },
+  status(ctx) {
+    enqueueCommandReply(ctx.norm, ctx.cmd, statusSnapshotBody(), { level: 'P2', title: '状态' });
+    return { ok: true };
+  },
+  sendMedia(ctx) {
+    if (busyDenied(ctx)) return { ok: false, reason: 'command_busy', replied: true };
+    // 复用车联网级的白名单校验：不通过就**不入 outbox**（也就不会走到发送）
+    const v = validateSendPath(ctx.cmd.args, CFG.media.allowDirs, CFG.media.maxBytes, CFG.media.allowedExt);
+    if (!v.ok) {
+      enqueueCommandReply(ctx.norm, ctx.cmd, `${formatUsage('发图')}\n（未执行原因：${v.reason}）`, { level: 'P2', title: '发图未执行' });
+      return { ok: false, reason: v.reason, replied: true };
+    }
+    appendOutbox(hubOutboundRow({
+      level: ctx.cmd.level,
+      ref: ACK_REF_PREFIX + ctx.norm.messageId,
+      type: 'reply',
+      dedupeKey: `wechat-inbound-reply:${ctx.norm.messageId}`,
+      title: '直达图片',
+      body: '',
+      media: [{ path: v.abs, mime: v.mime, kind: 'image' }],
+      origin: 'gateway',
+    }));
+    return { ok: true };
+  },
+  remind(ctx) {
+    if (busyDenied(ctx)) return { ok: false, reason: 'command_busy', replied: true };
+    const usage = () => enqueueCommandReply(ctx.norm, ctx.cmd, formatUsage('提醒'), {
+      level: 'P2', title: '提醒用法', dedupeKey: '微信中台:P2:reminder-usage',
+    });
+    const parts = splitRemindArgs(ctx.cmd.args);
+    if (!parts) { usage(); return { ok: false, reason: 'command_parse_failed', replied: true }; }
+    const t = parseRemindTime(parts.when, Date.now());
+    if (t.error) { usage(); return { ok: false, reason: 'command_parse_failed', replied: true }; }
+    if (Array.from(parts.text).length > CFG.maxBodyChars) {
+      usage();
+      return { ok: false, reason: 'command_parse_failed', replied: true };
+    }
+    const stem = String(ctx.norm.messageId).replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 110);
+    const reminder = {
+      id: `rem:${stem}`,
+      text: parts.text,
+      dueAtMs: t.dueAtMs,
+      status: 'pending',
+      level: ctx.cmd.level,
+      createdAt: isoLocal(),
+      firedAt: null,
+      originMid: ctx.norm.messageId,
+    };
+    const res = upsertReminder(REMINDERS, reminder, Date.now());
+    if (!res.ok) {
+      logEvent({ event: 'reminder_upsert_failed', id: safeStr(reminder.id, 80), reason: safeStr(res.reason || 'invalid', 40) });
+      return { ok: false, reason: 'command_failed', replied: false };
+    }
+    REMINDERS = res.data;
+    if (!saveReminders(CFG.remindersPath, REMINDERS)) {
+      logEvent({ event: 'reminder_write_failed', id: safeStr(reminder.id, 80), reason: 'save_failed' });
+      return { ok: false, reason: 'command_failed', replied: false };
+    }
+    logEvent({
+      event: 'reminder_created', id: safeStr(reminder.id, 80), level: reminder.level,
+      dueAtMs: reminder.dueAtMs, replaced: res.replaced === true,
+    });
+    return { ok: true };
+  },
+};
+
+// 执行一条命中/疑似指令：executing → executed | executed_failed（都消耗 id，见 ID_CONSUMING_ACTIONS）
+function executeCommand(norm, cmd, acceptedCount) {
+  const mid = norm.messageId;
+  const commandId = `cmd:${mid}`;
+  const command = cmd.command || null;
+  const def = command ? COMMAND_TABLE[command] : null;
+  appendInbox({
+    at: isoLocal(), action: 'executing', mode: 'live', messageId: mid, command, commandId,
+    write: Boolean(def && def.write),
+  });
+  logEvent({ event: 'inbound_command_executing', id: safeStr(mid, 64), command: safeStr(command || '', 20), write: Boolean(def && def.write) });
+
+  let r = { ok: false, reason: 'command_parse_failed', replied: false };
+  try {
+    if (cmd.ok === true && def) {
+      const handler = COMMAND_HANDLERS[def.handler];
+      r = (typeof handler === 'function' ? handler({ norm, cmd, accepted: acceptedCount }) : null) || r;
+    } else {
+      // 未启用 / 参数解析失败：回用法，不执行（§1.3：落 executed_failed 消耗终态）
+      const body = cmd.reason === 'command_disabled'
+        ? `这条指令当前未启用（commands.json 里 enabled=false）。\n${formatUsage(cmd.command)}`
+        : formatUsage(cmd.command);
+      enqueueCommandReply(norm, cmd, body, { level: 'P2', title: '用法' });
+      r = { ok: false, reason: cmd.reason, replied: true };
+    }
+  } catch {
+    r = { ok: false, reason: 'command_exception', replied: false };
+  }
+
+  if (r.ok) {
+    appendInbox({ at: isoLocal(), action: 'executed', mode: 'live', messageId: mid, command, commandId });
+    logEvent({ event: 'inbound_command_executed', id: safeStr(mid, 64), command: safeStr(command || '', 20) });
+    return;
+  }
+  appendInbox({
+    at: isoLocal(), action: 'executed_failed', mode: 'live', messageId: mid, command, commandId,
+    reason: safeStr(r.reason || 'command_failed', 40),
+  });
+  logEvent({
+    event: 'inbound_command_failed', id: safeStr(mid, 64),
+    command: safeStr(command || '', 20), reason: safeStr(r.reason || 'command_failed', 40),
+    replied: r.replied === true,
+  });
+  // 已经给主人回了用法/忙 提示的，不再叠加告警（避免两条重复消息）
+  if (r.replied !== true) {
+    alertOnce(`command_failed:${mid}`, 'command_failed', { command: command || '-', reason: r.reason || 'command_failed' }, CFG.inbound.nonTextReplyCooldownMs);
+  }
+}
+
+// 到期提醒：入 outbox（P 级取提醒自身 level，ref=reminder:<id>），标 fired + firedAt，清理过期 fired。
+function scanDueReminders() {
+  const now = Date.now();
+  const due = dueReminders(REMINDERS, now);
+  let dirty = false;
+  for (const r of due) {
+    try {
+      appendOutbox(hubOutboundRow({
+        level: r.level,
+        ref: `reminder:${r.id}`,
+        type: 'reminder',
+        dedupeKey: `微信中台:${r.level}:reminder:${r.id}`,
+        title: '提醒',
+        body: r.text,
+        origin: 'hub',
+      }));
+    } catch {
+      logEvent({ event: 'reminder_write_failed', id: safeStr(r.id, 80), reason: 'outbox_append_failed' });
+      continue;
+    }
+    r.status = 'fired';
+    r.firedAt = isoLocal();
+    dirty = true;
+    logEvent({ event: 'reminder_fired', id: safeStr(r.id, 80), level: r.level, lateMs: Math.max(0, now - Number(r.dueAtMs || now)) });
+  }
+  const cleaned = cleanReminders(REMINDERS, now, CFG.reminderRetainDays);
+  if (cleaned.removed) dirty = true;
+  if (dirty) {
+    REMINDERS = cleaned.data;
+    if (!saveReminders(CFG.remindersPath, REMINDERS)) {
+      logEvent({ event: 'reminder_write_failed', id: null, reason: 'save_failed' });
+    }
+  }
+}
+
 // ------------------------------------------------------------------ 消息归一化
 // WP2（§1.3）：item_list 的媒体识别（MVP 只支持图片入站）。
 //   type 1=文本、2=图片；带 voice_item/file_item/video_item 载体或 type 落在 3/4/5 的
@@ -1852,6 +2140,9 @@ function inboxMetaRow(action, mode, messageId, meta, extra) {
     textLen: meta.textLen, contextTokenLen: meta.contextTokenLen,
     // WP2（§1.3）：入站媒体只记 {kind, count}（无路径）；非媒体行不写这个字段
     ...(meta.media ? { media: meta.media } : {}),
+    // WP3（§1.3/#8）：指令透传（canonical 名 / cmd:<mid>）；非指令行不写
+    ...(meta.command ? { command: meta.command } : {}),
+    ...(meta.commandId ? { commandId: meta.commandId } : {}),
     ...(extra || {}),
   };
 }
@@ -2103,7 +2394,13 @@ function enqueueDispatch(item) {
 // 哪些终态/在途 action 会「消耗」一个 messageId（重投时必须判 duplicate）
 // 注意：dropped / duplicate 不消耗 —— message_state 非终态被丢弃的消息，之后可能以同一 id 重投
 //       （archived 行只写 inbox-archive.jsonl，其 id 由 loadArchivedSeen 直接放进 Set）
-const ID_CONSUMING_ACTIONS = new Set(['received', 'dispatching', 'dispatched', 'dispatch_failed', 'download_failed']);
+const ID_CONSUMING_ACTIONS = new Set([
+  'received', 'dispatching', 'dispatched', 'dispatch_failed',
+  // WP3（§1.3）：指令子状态机的在途/终态（executed_unknown = 崩溃恢复专用终态）
+  'executing', 'executed', 'executed_failed', 'executed_unknown',
+  // WP2（§1.3）：入站媒体下载失败终态
+  'download_failed',
+]);
 
 // ------------------------------------------------------------------ 启动恢复
 // 顺序（G3）：先倒读 inbox 尾重建幂等 Set → 再扫 received 无终态补分发 → 最后才 poll
@@ -2120,16 +2417,40 @@ function recoverInboxTail() {
   const pending = [];
   const unknown = [];
   const mediaPending = [];
+  const cmdPending = [];
+  const cmdUnknown = [];
   for (const [mid, r] of lastBy) {
     if (r.action === 'received') {
+      // WP3（§1.3/#12）：指令的 received 行 → **不补分发也不重跑**（宁可漏一次，不重复执行）
+      if (r.command || r.commandId) { cmdPending.push(r); continue; }
       // WP2（§1.3/§5.3）：图片消息的 received 行**不落 mediaItem**（设计如此：不落路径/线上字段），
       // 重启后既不能补分发（丢图 + 发空正文）、也不该重新下载（可能重复）。
       // 按「宁可漏一次」写成消耗终态 download_failed(media_recover_unknown) + P2。
       if (r.media && (r.media.count > 0 || r.media.kind)) mediaPending.push(r);
       else pending.push(r);
     } else if (r.action === 'dispatching') unknown.push(r);
+    // WP3（§1.3）：executing 无终态 → 与 dispatching 同规则，不自动重跑
+    else if (r.action === 'executing') cmdUnknown.push(r);
   }
   pending.sort((a, b) => Number(a.createTimeMs || 0) - Number(b.createTimeMs || 0));
+  for (const r of cmdPending) {
+    appendInbox({
+      at: isoLocal(), action: 'executed_unknown', mode: 'live', messageId: r.messageId,
+      command: r.command || null, commandId: r.commandId || `cmd:${r.messageId}`,
+      reason: 'recover_after_received',
+    });
+    logEvent({ event: 'inbound_command_unknown', id: safeStr(r.messageId, 64), reason: 'recover_after_received', command: safeStr(r.command || '', 20) });
+    alertOnce(`executed_unknown:${r.messageId}`, 'executed_unknown', { mid: r.messageId }, CFG.inbound.nonTextReplyCooldownMs);
+  }
+  for (const r of cmdUnknown) {
+    appendInbox({
+      at: isoLocal(), action: 'executed_unknown', mode: 'live', messageId: r.messageId,
+      command: r.command || null, commandId: r.commandId || `cmd:${r.messageId}`,
+      reason: 'recover_after_executing',
+    });
+    logEvent({ event: 'inbound_command_unknown', id: safeStr(r.messageId, 64), reason: 'recover_after_executing', command: safeStr(r.command || '', 20) });
+    alertOnce(`executed_unknown:${r.messageId}`, 'executed_unknown', { mid: r.messageId }, CFG.inbound.nonTextReplyCooldownMs);
+  }
   for (const r of mediaPending) {
     appendInbox({
       at: isoLocal(), action: 'download_failed', mode: 'live', messageId: r.messageId,
@@ -2150,7 +2471,10 @@ function recoverInboxTail() {
     logEvent({ event: 'inbound_dispatch_unknown', id: safeStr(r.messageId, 64), chatId: safeStr(chatId, 60), startedAt: safeStr(startedAt || '', 40) });
     alertOnce(`dispatch_unknown:${r.messageId}`, 'dispatch_unknown', { mid: r.messageId, chatId, startedAt });
   }
-  return { restored: rows.length, pending: pending.length, unknown: unknown.length, mediaSkipped: mediaPending.length };
+  return {
+    restored: rows.length, pending: pending.length, unknown: unknown.length,
+    mediaSkipped: mediaPending.length, commandSkipped: cmdPending.length, commandUnknown: cmdUnknown.length,
+  };
 }
 
 // ------------------------------------------------------------------ 轮询
@@ -2392,14 +2716,27 @@ function handleLiveBatch(r) {
       continue;
     }
     seenAdd(norm.messageId);
+    // WP3（§1.3/#14）：指令路由插入点——seenAdd/appendInbox(received) 之后、enqueueDispatch 之前。
+    // 命中指令（含「看起来是但没执行」的未启用/解析失败）→ 本地处理，不进 accepted。
+    const cmd = (COMMANDS.ok === true && norm.text) ? parseCommand(norm.text, COMMANDS) : { ok: false, reason: 'no_prefix' };
+    const isCmd = cmd.ok === true || cmd.reason === 'command_disabled' || cmd.reason === 'command_parse_failed';
+    if (isCmd) {
+      norm.meta.command = cmd.command || null;
+      norm.meta.commandId = `cmd:${norm.messageId}`;
+    }
     appendInbox(inboxMetaRow('received', 'live', norm.messageId, norm.meta, { reason: null, text: norm.text }));
     logEvent({
       event: 'inbound_received', id: safeStr(norm.messageId, 64), textLen: norm.meta.textLen,
       fromIdLen: norm.meta.fromIdLen, fromIdHash8: norm.meta.fromIdHash8,
       contextTokenLen: norm.meta.contextTokenLen, itemTypes: norm.meta.itemTypes,
+      ...(isCmd ? { command: safeStr(cmd.command || '-', 20), commandId: true } : {}),
     });
     if (norm.contextToken) {
       inboundContext = { token: norm.contextToken, tokenLen: norm.contextToken.length, messageId: norm.messageId, receivedAt: Date.now() };
+    }
+    if (isCmd) {
+      executeCommand(norm, cmd, accepted.length);
+      continue;
     }
     accepted.push({ messageId: norm.messageId, text: norm.text, createTimeMs: norm.meta.createTimeMs, mediaItem: norm.meta.mediaItem });
   }
@@ -2629,6 +2966,10 @@ async function runDaemon() {
   for (const f of [CFG.inbound.inboxPath, CFG.inbound.inboxArchivePath, CFG.inbound.inboundStatePath]) {
     try { fs.mkdirSync(path.dirname(f), { recursive: true }); } catch { /* ignore */ }
   }
+  // WP3（#2）：指令表与提醒表。都只是读（写只在命中指令/提醒到期时发生）。
+  // 读不到 commands.json → 指令全部按未命中处理（其余功能不受影响）。
+  applyCommandsConfig();
+  loadRemindersTable();
   const runningPid = findLiveInstance();
   if (runningPid) {
     logEvent({ event: 'config_error', id: null, reason: 'already_running', pid: runningPid });

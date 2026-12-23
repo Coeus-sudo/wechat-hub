@@ -27,3 +27,8 @@ node_modules/
 Thumbs.db
 .vscode/
 .idea/
+
+# command / reminder tables and media landing dir (deployment-side data)
+/commands.json
+/reminders.json
+/media/

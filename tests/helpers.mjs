@@ -186,6 +186,10 @@ export function mkTmpContext(opts) {
   if (o.maxBodyChars !== undefined) cfg.maxBodyChars = o.maxBodyChars;
   if (o.media) cfg.media = { ...(cfg.media || {}), ...o.media };
 
+  // WP3: command/reminder tables live under tmp so a deployment's repo-root files never leak in.
+  cfg.commandsPath = path.join(tmp, 'commands.json');
+  cfg.remindersPath = path.join(tmp, 'reminders.json');
+  cfg.reminderRetainDays = o.reminderRetainDays ?? 7;
   cfg.inbound.enabled = o.inbound === true;
   cfg.inbound.inboxPath = path.join(files.data, 'inbox.jsonl');
   cfg.inbound.inboxArchivePath = path.join(files.data, 'inbox-archive.jsonl');
@@ -212,6 +216,16 @@ export function mkTmpContext(opts) {
     // Override the stub adapter return values (files read on every call).
     stubFile(name, obj) {
       writeFileEnsured(path.join(files.stub, name), JSON.stringify(obj, null, 2) + '\n');
+    },
+    // commands.json / reminders.json writers (path is ctx.cfg.commandsPath / remindersPath).
+    writeCommands(obj) {
+      writeFileEnsured(ctx.cfg.commandsPath, JSON.stringify(obj, null, 2) + '\n');
+    },
+    writeReminders(obj) {
+      writeFileEnsured(ctx.cfg.remindersPath, JSON.stringify(obj, null, 2) + '\n');
+    },
+    readReminders() {
+      try { return JSON.parse(fs.readFileSync(ctx.cfg.remindersPath, 'utf8')); } catch { return null; }
     },
     // Create a file for outbound media tests: returns its absolute path.
     mkMediaFile(name, bytes) {

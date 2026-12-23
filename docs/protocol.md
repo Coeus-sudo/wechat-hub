@@ -131,17 +131,18 @@ queued ──> sending ──(成功)──> delivered(messageId, mediaName/medi
 
 ### 3.1 `inbox.jsonl`（执行队列）
 
-通用字段：`at` / `action` / `messageId` / `mode`。`action` 枚举：`received` / `dispatching` / `dispatched` / `dispatch_failed` / `download_failed` / `dropped` / `duplicate` / `archived`。
+通用字段：`at` / `action` / `messageId` / `mode`。`action` 枚举：`received` / `dispatching` / `dispatched` / `dispatch_failed` / `download_failed` / `executing` / `executed` / `executed_failed` / `executed_unknown` / `dropped` / `duplicate` / `archived`。
 
 - `text`（原文）只出现在 `received` 行（live 路径）。`archived` 行只写 `textPreview`（≤200 字截断预览）；`dropped` 行不存原文。
 - `media`（可选，图片消息）：只记 `{kind:"image", count:1}`，**不记路径、不记 basename、不记线上字段**（见 §3.9）。
+- `command` / `commandId`（可选，指令尝试）：canonical 名（`发`/`状态`/`发图`/`提醒`）与 `cmd:<messageId>`（仅日志/恢复用，见 §3.10）。
 - 元数据：`clientId`、`createTimeMs`、`messageType`、`messageState`、`groupPresent`、`itemTypes[]`、`fromIdLen`、`fromIdHash8`、`toIdLen`、`toIdHash8`、`toEqSelf`、`textLen`、`contextTokenLen`、`reason`。
 - `dispatch` 对象（仅 `dispatching` / `dispatched` / `dispatch_failed`）：
   `{to, chatId, startedAt, bodyFile?, timeoutMs, exitCode?, ms?, orcaMessageId?, timedOut?, stderrTailLen?}`。
-- `reason` 枚举：`no_message_id` | `bot_echo` | `state_not_final` | `group_message` | `from_mismatch` | `to_mismatch` | `non_text` | `media_only_unsupported` | `no_items` | `text_too_long` | `duplicate` | `spawn_failed` | `orca_timeout` | `orca_nonzero` | `no_bot_name` | `no_chat_id` | `no_handle`；媒体终态行的 reason：`media_unsupported` | `media_download_failed` | `media_path_escape` | `media_too_large` | `media_bad_ext` | `media_recover_unknown`；以及忽略原因如 `file_too_large` 等。
+- `reason` 枚举：`no_message_id` | `bot_echo` | `state_not_final` | `group_message` | `from_mismatch` | `to_mismatch` | `non_text` | `media_only_unsupported` | `no_items` | `text_too_long` | `duplicate` | `spawn_failed` | `orca_timeout` | `orca_nonzero` | `no_bot_name` | `no_chat_id` | `no_handle`；媒体终态行的 reason：`media_unsupported` | `media_download_failed` | `media_path_escape` | `media_too_large` | `media_bad_ext` | `media_recover_unknown`；指令终态行（`executed_failed` / `executed_unknown`）的 reason：`command_disabled` | `command_parse_failed` | `command_busy` | `command_failed` | `command_exception` | `recover_after_received` | `recover_after_executing` | `/发图` 的 `media_*`；以及忽略原因如 `file_too_large` 等。
 - 校验顺序固定：`message id` → 非 bot 回显 → `message_state ∈ {0,2}` → 非群 → `from_user_id === 账号 userId` → `to_user_id`（默认仅观测，不建议开启）→ 有非空文本或图片 → 长度 ≤ `maxInboundChars`（仅文本）→ 幂等。
-- 幂等集合只收「消耗 id」的 action：`received` / `dispatching` / `dispatched` / `dispatch_failed` / `download_failed` / `archived`；`dropped` 与 `duplicate` 不消耗 id。
-- **崩溃恢复**：启动时倒读 `inbox.jsonl` 尾部重建幂等集合；`received` 无终态 → 补分发；`dispatching` 无终态 → 记 `dispatch_unknown` + P0，**不自动重试**；`received` 带 `media` 且无终态 → 写 `download_failed(media_recover_unknown)` + P2，**不补分发也不重新下载**（见 §3.9）。
+- 幂等集合只收「消耗 id」的 action：`received` / `dispatching` / `dispatched` / `dispatch_failed` / `download_failed` / `executing` / `executed` / `executed_failed` / `executed_unknown` / `archived`；`dropped` 与 `duplicate` 不消耗 id。
+- **崩溃恢复**：启动时倒读 `inbox.jsonl` 尾部重建幂等集合；`received` 无终态 → 补分发；`dispatching` 无终态 → 记 `dispatch_unknown` + P0，**不自动重试**；`received` 带 `media` 且无终态 → 写 `download_failed(media_recover_unknown)` + P2，**不补分发也不重新下载**（见 §3.9）；`received` 带 `command` 或 `executing` 无终态 → 写 `executed_unknown` + P0，**不补分发也不重跑**（见 §3.10）。
 - **信任边界**：`inbox.jsonl` 没有认证，任何能写这个目录的进程都能伪造 `received` 行（下次启动会被补分发）。只允许中台写。
 
 ### 3.2 `inbox-archive.jsonl`
@@ -222,6 +223,8 @@ queued ──> sending ──(成功)──> delivered(messageId, mediaName/medi
 | 非文本 / 群消息 / 非本人 / 超长 | 丢弃；按类型聚合告警（P0/P1/P2，带冷却） |
 | 入站图片下载/落盘失败（含越界、超限、坏扩展名、适配器未导出 `downloadMedia`） | `download_failed` 消耗终态 + P2；不重试整条、重启后不补分发也不重新下载（§3.9） |
 | 语音/文件/视频且无文本 | `dropped(media_only_unsupported)` + P2（与 `non_text` 共用冷却） |
+| 指令执行失败（未启用/参数解析失败/白名单/忙） | `executed_failed` 消耗终态 + 用法/忙 回复（P2）；不投会话、不重试 |
+| 指令执行中断（`received+command` / `executing` 无终态） | 重启后 `executed_unknown` + P0；不补分发、不重跑 |
 | baseline 阶段失败 | 不退出、退避重试；累计 10 次 P0 `baseline_stalled` |
 | `--dry-run` | 不 poll、不 spawn，只记 `inbound_disabled reason=dry_run`（测试桩模式除外） |
 
@@ -280,3 +283,30 @@ queued ──> sending ──(成功)──> delivered(messageId, mediaName/medi
 - 按 mtime 删超过 `media.retainDays`（默认 7 天）的文件；
 - 再按总量上限 `media.retainMaxBytes`（默认 512MB）从最旧开始删到不超限；
 - 只动普通文件（不跟符号链接、不递归），日志只记计数与字节数：`inbound_media_swept` / `inbound_media_sweep_failed`。
+
+### 3.10 指令（A1）与提醒
+
+**子状态机**（与出站/分发正交，见 `docs/configuration.md` §1.4）：
+
+```
+received(带 command/commandId) ──> executing ──> executed          （本地执行成功）
+                                        │      └─> executed_failed    （命令级失败：未启用/解析/白名单/忙）
+                                        └─(进程崩溃)──> executed_unknown （P0，不自动重跑）
+```
+
+- **不经过 `dispatchToBot`**：不 spawn `orca orchestration send`、不投会话、0 token；`scheduleAck` 对指令永不触发（它只在分发成功分支被调），所以指令消息**不会有 20 秒兜底回执**。
+- `received` 行带 `command`（canonical 名）与 `commandId`（`cmd:<messageId>`，仅日志/恢复用）；幂等仍以 `messageId` 进 `seen`。
+- 回复统一走 outbox：`origin:"gateway"` + `ref:"inbound:<mid>"` + `type:"reply"`，`level` 取命令表（`发` P1 / `发图` P1 / `提醒`、`状态`、用法与忙提示 P2）。`/发` 的正文就是回复本身；`/发图` 入的是一条带 `media` 的回复行（走 §1.5 媒体链路）。
+- `executed_failed.reason`：`command_disabled`（未启用）| `command_parse_failed`（未知命令名 / 缺参数 / 超长 / 提醒时间解析失败）| `command_busy`（`acl.denyWhenBusy` 生效时）| `/发图` 的 `media_*`（白名单/超限/坏扩展名/不存在）| `command_failed`（落盘失败）| `command_exception`。
+- 未启用/解析失败的回复带该命令的用法；`提醒` 的用法回复固定 `dedupeKey:"微信中台:P2:reminder-usage"`（30 分钟窗内合并）。
+- **崩溃恢复**：`received` 带 `command` → 写 `executed_unknown(reason:"recover_after_received")` + P0；`executing` 无终态 → 写 `executed_unknown(reason:"recover_after_executing")` + P0；两者都**不补分发、不重跑**（宁可漏一次，不重复执行）。
+- **提醒行**：`tick()` 每轮扫 `reminders.json`，`dueAtMs <= now && status==="pending"` → 入队 outbox：
+
+```json
+{"id":"msg_…","level":"<提醒自身 level>","project":"微信中台","ref":"reminder:<id>","type":"reminder",
+ "dedupeKey":"微信中台:<level>:reminder:<id>","title":"提醒","body":"<提醒原文>","origin":"hub","state":"queued"}
+```
+
+  随即置 `status:"fired"` + `firedAt`（整文件原子写）；`firedAt` 早于 `reminderRetainDays` 的条目在 `tick()` 里清掉。提醒表 schema 见 `docs/configuration.md` §1.5。
+- **日志事件**：`commands_loaded` / `reminders_loaded` / `inbound_command_executing` / `inbound_command_executed` / `inbound_command_failed`（带 `command`/`reason`/`replied`）/ `inbound_command_busy` / `inbound_command_unknown` / `reminder_created` / `reminder_fired` / `reminder_write_failed` / `reminder_upsert_failed`。
+- **告警**：`executed_unknown`（P0，逐消息）；`command_failed`（P2，逐消息）只在**没能给主人回消息**（落盘失败等）时补发，避免和用法回复重复。

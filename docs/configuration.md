@@ -40,6 +40,10 @@
 | `orcaWorktree` | `''` | 看门狗通过 `orca terminal create --worktree <值>` 拉起中台时用的工作区选择器，例如 `path:D:/WeChatHub` 或 `folder:<id>` |
 | `orcaTerminalTitle` | `'微信中台'` | 看门狗创建的终端标题 |
 | `gatewayChatId` | `''` | 「发信请求」chat 的 GUID（`wechat-ask.ps1` 必填） |
+| `commandsPath` | `<repo>/commands.json` | 指令表路径（见 §1.4）。读不到/解析失败 → **指令全部按「未命中」处理**，其余功能正常 |
+| `remindersPath` | `<repo>/reminders.json` | 提醒表路径（见 §1.5） |
+| `reminderRetainDays` | `7` | `fired` 提醒保留天数（更早的在 tick 里清掉） |
+| `media` | 见 §1.3 | 媒体目录、超时、白名单、保留策略 |
 | `inbound` | 见下 | 入站配置 |
 
 未知顶层键不会导致启动失败，但会在 `hub-log.jsonl` 记 `config_error reason=unknown_key`。
@@ -72,6 +76,100 @@
 | `dispatch.timeoutMs` | `30000` | `orca orchestration send` 子进程超时 |
 | `dispatch.maxPendingDispatch` | `20` | 待分发队列上限；达到后暂停 poll（背压，不丢弃） |
 
+### 1.3 `media` 键（媒体）
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `dir` | `<repo>/tmp/wechat-media` | 媒体根目录；入站落在 `<dir>/inbound/`。环境变量 `WECHAT_HUB_MEDIA_DIR` 覆盖它（最后生效） |
+| `timeoutMs` | `90000` | `sendMedia` / `downloadMedia` 的超时（媒体专用，**不与** `sendTimeoutMs` 混用） |
+| `inboundMaxBytes` | `20971520` | 入站单张图片落盘上限；超限 `download_failed(media_too_large)` |
+| `retainDays` | `7` | 入站媒体保留天数（按 mtime；`0` = 不按时间删） |
+| `retainMaxBytes` | `536870912` | 入站媒体目录总量上限；超限从最旧删到不超限 |
+| `minSendIntervalMs` | `60000` | 出站媒体最小间隔（独立于顶层 `minSendIntervalMs`） |
+| `quotaPerHour` | `6` | 出站媒体每小时上限（`0` = 不限）；超限 `throttled(reason="media_quota")` |
+| `allowDirs` | `[]` | 出站发送白名单（realpath 前缀匹配）；**空 = 媒体发送关闭** |
+| `maxBytes` | `10485760` | 出站单图上限 |
+| `allowedExt` | `.jpg .jpeg .png .gif .webp .bmp` | 出站/入站扩展名白名单（小写比较） |
+| `maxItemsPerMessage` | `1` | 单条消息最多几项媒体（MVP 固定 1） |
+
+**`hub.json.media` ↔ `commands.json.media` 的覆盖关系**（重要）：
+
+- `commands.json.media` **只认 4 个策略键**：`allowDirs` / `maxBytes` / `allowedExt` / `maxItemsPerMessage`，并且**只覆盖它在文件里真的写了的键**（没写就沿用 `hub.json.media` 的值）。
+- 其余 7 个键（`dir` / `timeoutMs` / `inboundMaxBytes` / `retainDays` / `retainMaxBytes` / `minSendIntervalMs` / `quotaPerHour`）**只能写在 `hub.json.media`**；写进 `commands.json.media` 会被当成未知键告警并忽略。
+- 生效顺序：内置默认值 → `hub.json.media` → `commands.json.media`（上面 4 个键覆盖）→ `WECHAT_HUB_MEDIA_DIR`（只覆盖 `dir`，最后生效）。
+- 读不到 `commands.json` 时，4 个策略键就用 `hub.json.media` 的值；`allowDirs` 为空即「媒体发送关闭」（`/发图` 恒拒 `media_not_allowed`）。
+- `/发图` 的路径校验、出站媒体行、入站图片落盘都走同一套 realpath 白名单（见 `docs/protocol.md` §1.5 与 §3.9）。
+
+### 1.4 `commands.json`（指令表，部署侧文件，不进仓库）
+
+默认路径 `hub.json.commandsPath`（`<repo>/commands.json`，已在 `.gitignore` 里）。示例见 [examples/commands.example.json](../examples/commands.example.json)。
+
+```json
+{
+  "version": 1,
+  "triggers": ["/", "@<你的触发词> "],
+  "commands": {
+    "发":   { "enabled": true,  "aliases": ["send", "发消息"], "level": "P1", "maxChars": 20000 },
+    "状态": { "enabled": true,  "aliases": ["status"],        "level": "P2" },
+    "发图": { "enabled": false, "aliases": ["图片", "img"],    "level": "P1" },
+    "提醒": { "enabled": true,  "aliases": ["remind"],        "level": "P1" }
+  },
+  "media": {
+    "allowDirs": ["<发送目录绝对路径>"],
+    "maxBytes": 10485760,
+    "allowedExt": [".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"],
+    "maxItemsPerMessage": 1
+  },
+  "acl": { "denyWhenBusy": true }
+}
+```
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `version` | `1` | 未知版本只 warn |
+| `triggers` | `["/"]` | 最多 2 项。`"/"` 固定存在且不可关闭；第二项必须是 `"@<触发词> "` 形态（大小写不敏感、必须后跟空白）。其它值 warn 并忽略 |
+| `commands` | 全部 `enabled:false` | **代码只认固定命令表 `{发, 状态, 发图, 提醒}`**。配置只能 `enabled` 开关、`aliases` 改名、`level`/`maxChars` 调参；**未知命令名 warn + 忽略，不能注入新命令** |
+| `commands.<n>.enabled` | `false` | 新命令/危险命令必须手动开 |
+| `commands.<n>.aliases` | `[]` | 别名（匹配不区分大小写，最多 8 个） |
+| `commands.<n>.level` | 表内默认（发 P1 / 状态 P2 / 发图 P1 / 提醒 P1） | `P0`/`P1`/`P2`，决定回复/提醒的优先级 |
+| `commands.<n>.maxChars` | `20000`（发图 512） | 参数长度上限，超过按解析失败处理（夹到 `20000`） |
+| `media` | 无 | 见 §1.3 的覆盖关系（只有 4 个策略键生效） |
+| `acl.denyWhenBusy` | `true` | 入站 `blocked` / 分发队列满 / 进程将停时，**写类命令**（`发`/`发图`/`提醒`）拒执行并回「忙，稍后再试」；只读 `/状态` 不受限 |
+
+未知顶层键（含未知命令名）不导致启动失败，只在 `hub-log.jsonl` 记 `config_error reason=unknown_key|unknown_command`。
+**读不到或解析失败** → 指令全部按「未命中」处理（消息照常转发给 bot），记一条 `commands_loaded ok=false`。
+
+### 1.5 `reminders.json`（提醒表，部署侧文件，不进仓库）
+
+默认路径 `hub.json.remindersPath`（`<repo>/reminders.json`，已在 `.gitignore` 里）。整文件原子写（tmp + rename），单写者只有中台。
+
+```json
+{
+  "version": 1,
+  "reminders": [
+    {
+      "id": "rem:<messageId>",
+      "text": "提醒原文（≤ maxBodyChars）",
+      "dueAtMs": 1766480000000,
+      "status": "pending",
+      "level": "P1",
+      "createdAt": "2026-12-23T15:47:00+08:00",
+      "firedAt": null,
+      "originMid": "<messageId>"
+    }
+  ]
+}
+```
+
+- `id`：`rem:<messageId>`，**幂等键**——同 id 重复创建 = 覆盖原提醒，不新增条目。
+- `status`：`pending` / `fired`。`tick()` 每轮扫一次：`dueAtMs <= now` 且 `pending` → 入队 outbox（`ref:"reminder:<id>"`、`dedupeKey:"微信中台:<level>:reminder:<id>"`、`level` 取提醒自身的）→ 置 `fired` + `firedAt`。
+- 清理：`firedAt` 早于 `reminderRetainDays`（默认 7 天）的条目在 `tick()` 里移除。
+- 时间语法（`parseRemindTime`，确定性、无自然语言、只认本机时区）：
+  - `HH:MM` / `H:MM`：今天该时刻；若 `<= now` 顺延到明天同一时刻；
+  - `+Ns` / `+数字 [smh]`：相对时间（`+45` = 45 秒、`+30m`、`+2h`）；
+  - `YYYY-MM-DD HH:MM` 或 `YYYY-MM-DDTHH:MM`：本机时区绝对时刻；
+  - 其余（`明天9点`、带时区后缀、空串）→ 用法回复，**不落提醒**。
+
 ## 2. 环境变量
 
 ### 2.1 信任锚点（不取自 `hub.json`）
@@ -89,6 +187,7 @@
 | 变量 | 适用 | 说明 |
 |---|---|---|
 | `WECHAT_HUB_BODY_DIR` | hub | 入站正文临时目录，默认 `<repo>/tmp/wechat-inbound` |
+| `WECHAT_HUB_MEDIA_DIR` | hub | 覆盖 `hub.json.media.dir`（媒体落地/出站建议目录；**不是**信任锚，白名单来自 `media.allowDirs`） |
 | `WECHAT_HUB_STUB_DIR` | hub / tests | 测试桩目录（尾斜杠自动处理），默认 `<repo>/tmp/stub` |
 | `WECHAT_HUB_TEST_STUB=1` | hub / tests | **仅测试**：允许 `apiJsPath` 落在 `WECHAT_HUB_STUB_DIR` 下；生产不要设置 |
 | `WECHAT_HUB_TEST_FAKE_ORCA=1` | hub / tests | **仅测试**：用 `WECHAT_HUB_STUB_DIR/fake-orca.mjs` 代替 Orca CLI |
@@ -177,6 +276,10 @@ powershell -ExecutionPolicy Bypass -File hub-supervisor.ps1 [-DryRun]
 
 ## 5. 可选：mailbox-direct
 
+> **已被 `examples/pi-extension/wechat-commands.ts` 取代，只保留兼容。** 旧的 `mailbox-direct.mjs` 是 tail pi 会话
+> jsonl——消息**已经进过模型**才被拦下，省不了 token，也不能可靠区分来源；pi 扩展在 `input` 事件层就拦住了（0 token，
+> 见 §7 与 `docs/architecture.md` §7）。**两套触发词不要同时启用**（否则一条消息会被处理两次），新部署优先用扩展。
+
 只有显式配置才会运行；没有 `MAILBOX_DIRECT_SESSION_ID` / `MAILBOX_DIRECT_NATIVE_ID` 且没传 `-Config` 时，脚本会记一条 `not_configured` 并退出 0。
 
 | 环境变量 | 默认 | 说明 |
@@ -207,3 +310,23 @@ powershell -ExecutionPolicy Bypass -File hub-supervisor.ps1 [-DryRun]
    - `gatewayChatId = <发信请求 chat id>`
 5. **给中台 Orca 身份**：用 Orca 终端启动中台（见 [deployment-orca-windows.md](deployment-orca-windows.md)），中台才能得到 `term_<uuid>` 句柄完成入站分发。
 6. **SOUL 必须包含的要点**：读取 `outbox.jsonl` 判断是否已回复；回复总是 `-Origin gateway -Ref "inbound:<id>" -DedupeKey "wechat-inbound-reply:<id>"`；同一封来信默认只回一条；`wechat-ask.ps1` 请求先做「该不该打扰/重复/合并/夜间静默」判断；只发给主人本人；不修改 outbox / 不伪造 origin。
+## 7. A2：pi 扩展（可选，0 token 直达）
+
+`examples/pi-extension/` 是一个 pi 扩展：在 Orca chat 里打 `/发 <文字>` 会被扩展在 `input` 事件层截住，
+直接入队 `wechat-send.ps1` 并返回 `{ action: "handled" }`——**不启动 run、不进模型、0 token**。
+安装/灰度/回滚见 [examples/pi-extension/README.md](../examples/pi-extension/README.md)，
+链路与风险见 [docs/architecture.md](architecture.md) §7 与 [docs/security.md](security.md) §5.1。
+
+全部配置都是环境变量（都有安全默认值；**不给就基本不生效**，fail-open）：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `WECHAT_HUB_EXT_BOT_DIRS` | 空 | **必填**。允许生效的 bot 主目录白名单（`;` 分隔；Windows 建议只用 `;`，posix 也可用 `:`）。**为空 = 扩展整体不生效**；目录可以是 bot 主目录或其子目录（如 `<bot-cwd>/.pi`）。灰度先只给一个目录 |
+| `WECHAT_HUB_EXT_SEND_PS1` | 扩展同目录的 `wechat-send.ps1` | 入队脚本绝对路径（部署时按实际填，如 `<repo>/wechat-send.ps1`）；不存在 → 一律 `continue` |
+| `WECHAT_HUB_EXT_PAUSE_FILE` | 扩展同目录的 `wechat-commands.pause` | 暂停文件：文件存在 → 所有指令直接 `continue`（不卸载扩展也能一步停用） |
+| `WECHAT_HUB_EXT_TRIGGER` | 空 | 可选触发词（如 `@<trigger>`）。配置后支持 `@<trigger> /发 <文字>`（大小写不敏感、必须整词 + 空白）。**为空时只认 `/`**——公开仓库不放具体触发词，也避免与 `mailbox-direct` 撞车 |
+| `WECHAT_HUB_EXT_MAX_TEXT` | `4000` | 正文最大字符数（`Array.from` 计字符）；超过 → `continue`。上限夹到 `20000`（argv 长度保护） |
+| `WECHAT_HUB_EXT_TIMEOUT_MS` | `15000` | 发送脚本超时（毫秒），范围 `1000`–`120000`；超时即 `continue` |
+| `WECHAT_HUB_EXT_SEND_CMD` | 空 | **仅自测/特殊部署**：覆盖解释器（默认 Windows `powershell.exe`、其它平台 `pwsh`）。设置后 argv 变成 `<SEND_CMD> <SEND_PS1> -Origin gateway …`（不带 `-NoProfile -File`） |
+
+扩展只支持 `/发 <文字>`（A2 MVP）：不做 `/发图`、`/提醒`、贴图（要读本机文件/定时器的能力只能在 A1 提供）。

@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "triggers": ["/", "@<你的触发词> "],
+  "commands": {
+    "发": { "enabled": true, "aliases": ["send", "发消息"], "level": "P1", "maxChars": 20000 },
+    "状态": { "enabled": true, "aliases": ["status"], "level": "P2" },
+    "发图": { "enabled": false, "aliases": ["图片", "img"], "level": "P1" },
+    "提醒": { "enabled": true, "aliases": ["remind"], "level": "P1" }
+  },
+  "media": {
+    "allowDirs": ["C:/path/to/wechat-hub/media-send"],
+    "maxBytes": 10485760,
+    "allowedExt": [".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"],
+    "maxItemsPerMessage": 1
+  },
+  "acl": {
+    "denyWhenBusy": true
+  }
+}

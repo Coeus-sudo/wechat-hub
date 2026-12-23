@@ -804,7 +804,15 @@ export function createSystemIo(env = process.env) {
         finish({ ok: false, code: null, stdout: '', stderr: '', error: 'timeout' })
       }, timeoutMs)
       try {
-        child = spawn(argv[0], argv.slice(1), { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+        // orcaBin 也可以是一个 .mjs/.js 包装器（自测 / 特殊部署）：用当前 node 执行它。
+        // 其它情况一律按原样 spawn（生产就是 orca 可执行文件）。
+        const bin = String(argv[0] || '')
+        const asScript = /\.(mjs|cjs|js)$/i.test(bin)
+        child = spawn(
+          asScript ? process.execPath : bin,
+          asScript ? [bin, ...argv.slice(1)] : argv.slice(1),
+          { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
+        )
       } catch (e) {
         clearTimeout(timer)
         return finish({ ok: false, code: null, stdout: '', stderr: '', error: shortErr(e) })
@@ -1698,22 +1706,41 @@ async function notifyOwner({ cfg, io, log, text, urgency, kind }) {
 }
 
 // ---------------------------------------------------------------- CLI
+// 参数解析。`--only` / `--threshold` 的非法值一律进 errors（main 直接以参数错误退出，
+// 不做任何动作、不写 state/log），绝不静默忽略 —— 静默忽略会让 `--only inbx`（拼错）
+// 变成“作用于三个会话”，太危险。
 export function parseArgs(argv) {
-  const out = { mode: 'due', only: '', threshold: 0, configPath: '', help: false, unknown: [] }
-  const take = (i) => (i + 1 < argv.length ? argv[i + 1] : '')
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i]
+  const out = { mode: 'due', only: '', threshold: 0, configPath: '', help: false, unknown: [], errors: [] }
+  // 支持 `--only=inbox` / `--threshold=1` / `--config=<path>` 等号写法（否则 `--only=inbox`
+  // 会被当成未知参数而静默退回“三个会话全都处理”，与本次修复的 hazard 同类）。
+  const list = []
+  for (const raw of argv) {
+    const m = /^--(only|threshold|config)=(.*)$/.exec(String(raw))
+    if (m) { list.push(`--${m[1]}`, m[2]) } else list.push(raw)
+  }
+  const take = (i) => (i + 1 < list.length ? list[i + 1] : '')
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i]
     if (a === '--help' || a === '-h') out.help = true
     else if (a === '--once') out.mode = 'once'
     else if (a === '--dry-run' || a === '--dryrun') out.mode = 'dry_run'
     else if (a === '--check-only' || a === '--precheck') out.mode = 'check_only'
     else if (a === '--due') out.mode = 'due'
-    else if (a === '--only') { out.only = take(i); i++ }
-    else if (a === '--threshold') {
-      const n = Number(take(i))
+    else if (a === '--only') {
+      const raw = take(i)
       i++
-      if (Number.isInteger(n) && n > 0) out.threshold = n
-      else out.unknown.push('--threshold')
+      const key = String(raw || '').trim().toLowerCase()
+      if (!key) out.errors.push('--only 需要一个值：inbox | mailbox | home')
+      else if (!CHAT_KEYS.includes(key)) out.errors.push(`--only 只接受 inbox | mailbox | home（收到 "${safeStr(raw, 20)}"）`)
+      else out.only = key
+    } else if (a === '--threshold') {
+      const raw = take(i)
+      i++
+      const n = Number(raw)
+      if (!raw || !raw.trim()) out.errors.push('--threshold 需要一个正整数（token 数）')
+      else if (!Number.isFinite(n) || !Number.isInteger(n) || n <= 0) {
+        out.errors.push(`--threshold 必须是正整数（收到 "${safeStr(raw, 20)}"）`)
+      } else out.threshold = n
     } else if (a === '--config') { out.configPath = take(i); i++ }
     else out.unknown.push(a)
   }
@@ -1731,17 +1758,20 @@ export function helpText() {
     '  node session-patrol.mjs --check-only 超阈值且无跳过条件 → exit 0，否则 exit 1（供 automation --precheck）',
     '',
     '选项：',
-    '  --only <inbox|mailbox|home>  只处理一个会话',
-    '  --threshold <n>              临时覆盖阈值（不写回配置）',
+    '  --only <inbox|mailbox|home>  只处理一个会话（大小写不敏感；其它值 = 参数错误）',
+    '  --threshold <n>              临时覆盖阈值，必须是正整数（不写回配置；其它值 = 参数错误）',
     '  --config <path>              配置文件路径（默认脚本同目录 session-patrol.json）',
     '  --help                       显示本帮助',
     '',
     '分支① 压缩为主；分支② 换新会话仅作退路（rotate.enabled 默认 false，需部署时显式打开）。',
-    '退出码：0 正常 / 1 压缩失败或 check-only 不满足 / 2 内部错误',
+    '退出码：0 正常 / 1 压缩失败或 check-only 不满足 / 2 参数错误或内部错误',
+    '参数错误不做任何动作，也不写 state/log/锁。',
   ].join('\n')
 }
 
 // 退出码映射（供 main 与测试共用）
+export const EXIT_PARAM = 2 // 参数错误（与内部错误同码；两者都不做任何巡检动作）
+
 export function exitCodeFor(mode, outcome) {
   if (mode === 'check_only') return outcome === 'ok' ? 0 : 1
   if (mode === 'dry_run') return 0
@@ -1759,6 +1789,12 @@ function printErr(line) {
 
 async function main(argv) {
   const args = parseArgs(argv)
+  // 参数错误：先报错退出（exit 2），不读配置、不建 io、不写 state/log/锁，也绝不动作。
+  if (args.errors.length) {
+    for (const e of args.errors) printErr(`session-patrol: ${e}`)
+    printErr('session-patrol: 用 --help 看用法；非法参数不会执行任何巡检动作。')
+    return EXIT_PARAM
+  }
   for (const a of args.unknown) printErr(`session-patrol: ignored argument ${safeStr(a, 40)}`)
   if (args.help) {
     print(helpText())

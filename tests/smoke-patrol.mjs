@@ -14,6 +14,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { DatabaseSync } from 'node:sqlite'
 import {
   CONFIG_DEFAULTS, MEMORY_PROMPT, CHAT_KEYS, LOG_ROTATE_BYTES,
   safeStr, hash8, iso, stampCompact, isGuid,
@@ -26,7 +27,7 @@ import {
   buildRotateIntro, buildRotateSuccessText, buildRotateFailureText,
   normalizeState, serializeState, lockIsBusy, rotateLogIfNeeded, sanitizeFields,
   createSystemIo, normalizeConfig as _nc, runRound, acquireLock, releaseLock,
-  parseJsonOutput, unwrap, resolveChats, exitCodeFor,
+  parseJsonOutput, unwrap, resolveChats, exitCodeFor, parseArgs,
 } from '../session-patrol.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -1267,6 +1268,272 @@ test('CLI: 未知参数只提示不崩', () => {
   const r = runCli(['--dry-run', '--config', f.cfgPath, '--bogus'])
   check('cli.unknown arg exit 0', r.status === 0, r.status)
   check('cli.unknown arg warned', String(r.stderr).includes('--bogus'), r.stderr)
+})
+
+// ================================================================ 修复轮 2：CLI 参数校验（真实进程 + fake 数据源）
+test('parseArgs: --only / --threshold 非法值都是参数错误（不再静默忽略）', () => {
+  const bad = [
+    [['--only', 'inbx'], '--only'],
+    [['--only', 'inboxx'], '--only'],
+    [['--only', 'inbox,home'], '--only'],
+    [['--threshold', 'abc'], '--threshold'],
+    [['--threshold', '10万'], '--threshold'],
+    [['--threshold', '0'], '--threshold'],
+    [['--threshold', '-5'], '--threshold'],
+    [['--threshold', ''], '--threshold'],
+    [['--threshold', 'NaN'], '--threshold'],
+    [['--threshold', '1.5'], '--threshold'],
+  ]
+  for (const [argv, needle] of bad) {
+    const a = parseArgs(argv)
+    check(`args.bad ${argv.join(' ')}`, a.errors.some((e) => e.includes(needle)), a.errors)
+    check(`args.bad ${argv.join(' ')} not applied`, a.only === '' && a.threshold === 0, a)
+  }
+  const missing = parseArgs(['--only'])
+  check('args.missing value', missing.errors.length === 1 && missing.errors[0].includes('--only'), missing.errors)
+  check('args.missing threshold', parseArgs(['--threshold']).errors.length === 1)
+
+  const okOnly = parseArgs(['--only', 'Inbox'])
+  check('args.only case-insensitive', okOnly.only === 'inbox' && okOnly.errors.length === 0, okOnly)
+  check('args.only mailbox', parseArgs(['--only', 'mailbox']).only === 'mailbox')
+  check('args.only home', parseArgs(['--only', 'HOME']).only === 'home')
+  const okThr = parseArgs(['--threshold', '150000'])
+  check('args.threshold ok', okThr.threshold === 150000 && okThr.errors.length === 0)
+  // 等号写法：合法值照常、非法值同样报错（不能静默退回“三个会话全做”）
+  check('args.eq only ok', parseArgs(['--only=inbox']).only === 'inbox')
+  check('args.eq only bad', parseArgs(['--only=inbx']).errors.length === 1)
+  check('args.eq threshold ok', parseArgs(['--threshold=1']).threshold === 1)
+  check('args.eq threshold bad', parseArgs(['--threshold=abc']).errors.length === 1)
+  check('args.eq empty', parseArgs(['--only=']).errors.length === 1)
+  check('args.eq config', parseArgs(['--config=/tmp/x.json']).configPath === '/tmp/x.json')
+  check('args.ok report no errors', parseArgs(['--once', '--only', 'inbox', '--threshold', '1']).errors.length === 0)
+})
+
+// fake orca：一个 .mjs 包装器（io.run 支持 .mjs/.js 包装器），把每次调用记进 calls.jsonl。
+const FAKE_ORCA_SRC = `import fs from 'node:fs'
+import path from 'node:path'
+const DIR = process.env.FAKE_ORCA_DIR
+const argv = process.argv.slice(2)
+function record(extra) {
+  try { fs.appendFileSync(path.join(DIR, 'calls.jsonl'), JSON.stringify(Object.assign({ argv }, extra)) + '\\n') } catch {}
+}
+function out(result) {
+  process.stdout.write(JSON.stringify({ id: 'fake', ok: true, result }) + '\\n')
+  process.exit(0)
+}
+const chats = JSON.parse(process.env.FAKE_ORCA_CHATS || '[]')
+const sessions = JSON.parse(process.env.FAKE_ORCA_SESSIONS || '{}')
+if (argv[0] === 'bot' && argv[1] === 'chats') { record({ op: 'bot chats' }); out({ bot: 'fake', chats }) }
+if (argv[0] === 'bot' && argv[1] === 'item') { record({ op: 'bot item' }); out({ items: [] }) }
+if (argv[0] === 'agent' && argv[1] === 'list') { record({ op: 'agent list' }); out({ agents: [] }) }
+if (argv[0] === 'orchestration' && argv[1] === 'worker-list') { record({ op: 'worker list' }); out({ workers: [] }) }
+if (argv[0] === 'agent' && argv[1] === 'wait') { record({ op: 'agent wait' }); out({ state: 'done' }) }
+if (argv[0] === 'agent' && argv[1] === 'send') {
+  const id = String(argv[2] || '')
+  const text = String(argv[3] || '')
+  if (text.indexOf('PATROL_COMPACT') === 0) {
+    record({ kind: 'agent_send', chatId: id, marker: 'compact' })
+    const payload = JSON.parse(text.slice(text.indexOf('{')))
+    const st = { lastRequest: { runId: payload.runId, requestedAt: payload.requestedAt, outcome: 'success', tokensBefore: 50000, tokensAfter: 10000, usageVerified: true, error: '' } }
+    fs.writeFileSync(path.join(process.env.FAKE_ORCA_HUB, 'session-compact-state.json'), JSON.stringify(st, null, 2) + '\\n')
+    const file = sessions[id]
+    if (file) {
+      fs.appendFileSync(file, JSON.stringify({ type: 'compaction' }) + '\\n')
+      fs.appendFileSync(file, JSON.stringify({ type: 'message', message: { role: 'assistant', usage: { totalTokens: 10000 } } }) + '\\n')
+    }
+    out({ requestId: 'fake-compact' })
+  }
+  if (text.indexOf('【系统维护') === 0) {
+    record({ kind: 'agent_send', chatId: id, marker: 'memory' })
+    try { fs.appendFileSync(process.env.FAKE_ORCA_MEMORY, '- 巡检前记的一条要点\\n') } catch {}
+    out({ requestId: 'fake-memory' })
+  }
+  record({ kind: 'agent_send', chatId: id, marker: 'other' })
+  out({})
+}
+record({ op: 'unhandled' })
+process.stdout.write(JSON.stringify({ id: 'fake', ok: true, result: {} }) + '\\n')
+`
+
+// 一个完整的假世界：hub.json / hub-state.json / MEMORY.md / fake Orca DB + session jsonl / fake orca
+function cliWorld({ thresholdTokens = 200000 } = {}) {
+  const dir = tmpdir('cli-world')
+  const hub = path.join(dir, 'hub')
+  const sessionsDir = path.join(dir, 'sessions')
+  fs.mkdirSync(hub, { recursive: true })
+  fs.mkdirSync(sessionsDir, { recursive: true })
+
+  const ids = { inbox: GUID_INBOX, mailbox: GUID_MAILBOX, home: GUID_HOME }
+  const sessions = {}
+  for (const [key, id] of Object.entries(ids)) {
+    const file = path.join(sessionsDir, `s-${key}.jsonl`)
+    fs.writeFileSync(file, [
+      JSON.stringify({ type: 'message', message: { role: 'user', content: 'hi' } }),
+      JSON.stringify({ type: 'message', message: { role: 'assistant', usage: { totalTokens: 50000 } } }),
+    ].join('\n') + '\n', 'utf8')
+    sessions[id] = file
+  }
+
+  const dbPath = path.join(dir, 'agent-session-domain.db')
+  const db = new DatabaseSync(dbPath)
+  db.exec('CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT)')
+  const ins = db.prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+  for (const [key, id] of Object.entries(ids)) {
+    ins.run(id, JSON.stringify({
+      sessionId: id,
+      conversationName: key,
+      providerHandleChain: [{ handle: { agent: 'pi', transport: 'jsonl-rpc', nativeId: sessions[id] } }],
+    }))
+  }
+  db.close()
+
+  fs.writeFileSync(path.join(hub, 'hub.json'), JSON.stringify({
+    inbound: { dispatch: { botName: '测试总机', chatId: ids.inbox, timeoutMs: 30000 } },
+    gatewayChatId: ids.mailbox,
+    orcaWorktree: 'path:REPLACE_WITH_WORKTREE',
+    orcaTerminalTitle: '测试中台',
+    maxBodyChars: 20000,
+  }, null, 2) + '\n', 'utf8')
+  fs.writeFileSync(path.join(hub, 'hub-state.json'), JSON.stringify({
+    pid: 111, handle: 'term_patroltest', startedAt: '2026-12-01T00:00:00+08:00',
+    inbound: { mode: 'live', pendingDispatch: 0, consecutiveFailures: 0 },
+  }, null, 2) + '\n', 'utf8')
+
+  const memory = path.join(hub, 'MEMORY.md')
+  fs.writeFileSync(memory, '- 旧要点一条\n', 'utf8')
+  const extPath = path.join(hub, 'session-compact.ts')
+  fs.writeFileSync(extPath, '// fake extension (tests)\n', 'utf8')
+  const shim = path.join(dir, 'fake-orca.mjs')
+  fs.writeFileSync(shim, FAKE_ORCA_SRC, 'utf8')
+
+  const cfgPath = path.join(hub, 'session-patrol.json')
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    hubDir: hub,
+    botName: '测试总机',
+    memoryFile: memory,
+    orcaBin: shim,
+    orcaDbPath: dbPath,
+    thresholdTokens,
+    compact: { timeoutSec: 5, pollIntervalMs: 1000, extensionPath: extPath },
+    memory: { enabled: true, timeoutSec: 5 },
+  }, null, 2) + '\n', 'utf8')
+
+  const chats = [
+    { id: ids.inbox, title: '收信箱', home: false, closed: false, lastActivityAt: 1 },
+    { id: ids.mailbox, title: '发信箱', home: false, closed: false, lastActivityAt: 2 },
+    { id: ids.home, title: 'Home', home: true, closed: false, lastActivityAt: 3 },
+  ]
+  const env = {
+    FAKE_ORCA_DIR: dir,
+    FAKE_ORCA_HUB: hub,
+    FAKE_ORCA_MEMORY: memory,
+    FAKE_ORCA_SESSIONS: JSON.stringify(sessions),
+    FAKE_ORCA_CHATS: JSON.stringify(chats),
+  }
+  const calls = () => {
+    try {
+      return fs.readFileSync(path.join(dir, 'calls.jsonl'), 'utf8').split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l))
+    } catch { return [] }
+  }
+  return {
+    dir, hub, cfgPath, memory, env, calls, ids,
+    statePath: path.join(hub, 'session-patrol-state.json'),
+    logPath: path.join(hub, 'session-patrol-log.jsonl'),
+    lockPath: path.join(hub, 'session-patrol.lock'),
+  }
+}
+
+function readLogs(file) {
+  try {
+    return fs.readFileSync(file, 'utf8').split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l))
+  } catch { return [] }
+}
+
+test('CLI: 未超阈值 → 什么都不做（真实进程 + fake 数据源）', () => {
+  const w = cliWorld({ thresholdTokens: 200000 }) // fake usage = 50000 < 阈值
+  const r = runCli(['--once', '--config', w.cfgPath], w.env)
+  check('under.exit 0', r.status === 0, { status: r.status, stderr: String(r.stderr).slice(0, 200) })
+  check('under.stdout only noop', String(r.stdout).trim() === 'noop', r.stdout)
+  check('under.no agent send', w.calls().every((c) => c.kind !== 'agent_send'), w.calls())
+  check('under.orca read-only queries happened', w.calls().some((c) => c.op === 'bot chats'), w.calls())
+
+  const st = JSON.parse(fs.readFileSync(w.statePath, 'utf8'))
+  check('under.lastCheckAt advanced', typeof st.lastCheckAt === 'string' && st.lastCheckAt.length > 0)
+  check('under.no lastActionAt', Object.values(st.chats || {}).every((c) => !c.lastActionAt), st.chats)
+  check('under.no fails', st.consecutiveFails === 0)
+  const logs = readLogs(w.logPath)
+  for (const ev of ['compact_request', 'compact_success', 'memory_flushed', 'notify_sent', 'rotate_success', 'compact_failed']) {
+    check(`under.no action log ${ev}`, !logs.some((l) => l.event === ev), logs.map((l) => l.event))
+  }
+  check('under.round_noop logged', logs.some((l) => l.event === 'round_noop'))
+  check('under.memory untouched', fs.readFileSync(w.memory, 'utf8') === '- 旧要点一条\n')
+  check('under.lock released', fs.existsSync(w.lockPath) === false)
+})
+
+test('CLI: --only inbox 只作用于收信箱（含 --dry-run 合法值退出 0）', () => {
+  const w = cliWorld({ thresholdTokens: 1 }) // fake usage 50000 > 1 → 三个都超阈值
+  const dry = runCli(['--dry-run', '--only', 'inbox', '--threshold', '1', '--config', w.cfgPath], w.env)
+  check('only.inbox dry exit 0', dry.status === 0, dry.status)
+  check('only.inbox dry prints inbox', String(dry.stdout).includes('dry-run inbox'), dry.stdout)
+  check('only.inbox dry excludes others', !String(dry.stdout).includes('dry-run mailbox') && !String(dry.stdout).includes('dry-run home'), dry.stdout)
+  check('only.inbox dry no writes', fs.existsSync(w.statePath) === false && fs.existsSync(w.logPath) === false)
+
+  const r = runCli(['--once', '--only', 'inbox', '--threshold', '1', '--config', w.cfgPath], w.env)
+  check('only.inbox exit 0', r.status === 0, { status: r.status, stdout: String(r.stdout).slice(0, 200) })
+  const sends = w.calls().filter((c) => c.kind === 'agent_send')
+  check('only.inbox sent something', sends.length > 0, sends)
+  check('only.inbox all inbox', sends.every((x) => x.chatId === w.ids.inbox), sends)
+  check('only.inbox never mailbox/home', !sends.some((x) => x.chatId === w.ids.mailbox || x.chatId === w.ids.home), sends)
+  const st = JSON.parse(fs.readFileSync(w.statePath, 'utf8'))
+  check('only.inbox only inbox state', Object.keys(st.chats || {}).join(',') === 'inbox', st.chats)
+  check('only.inbox lastActionAt set', !!st.chats.inbox.lastActionAt)
+})
+
+test('CLI: --only home 只作用于主聊天（大小写不敏感）', () => {
+  const w = cliWorld({ thresholdTokens: 1 })
+  const r = runCli(['--once', '--only', 'Home', '--threshold', '1', '--config', w.cfgPath], w.env)
+  check('only.home exit 0', r.status === 0, { status: r.status, stdout: String(r.stdout).slice(0, 200) })
+  const sends = w.calls().filter((c) => c.kind === 'agent_send')
+  check('only.home sent something', sends.length > 0, sends)
+  check('only.home only home', sends.every((x) => x.chatId === w.ids.home), sends)
+  const st = JSON.parse(fs.readFileSync(w.statePath, 'utf8'))
+  check('only.home only home state', Object.keys(st.chats || {}).join(',') === 'home', st.chats)
+})
+
+test('CLI: 非法 --only / --threshold → 退出 2、零动作、零写盘', () => {
+  const cases = [
+    ['--dry-run', '--only', 'inbx'],
+    ['--dry-run', '--only', 'inbox,home'],
+    ['--dry-run', '--threshold', 'abc'],
+    ['--dry-run', '--threshold', '10万'],
+    ['--dry-run', '--threshold', '0'],
+    ['--dry-run', '--threshold', '-5'],
+    ['--once', '--only', 'inbx'],
+    ['--dry-run', '--only=inbx'],
+    ['--dry-run', '--threshold=abc'],
+  ]
+  for (const argv of cases) {
+    const w = cliWorld({ thresholdTokens: 1 })
+    const r = runCli([...argv, '--config', w.cfgPath], w.env)
+    const tag = argv.join(' ')
+    check(`bad(${tag}) exit 2`, r.status === 2, { status: r.status, stderr: String(r.stderr).slice(0, 160) })
+    check(`bad(${tag}) stderr mentions arg`, String(r.stderr).includes('--only') || String(r.stderr).includes('--threshold'), r.stderr)
+    check(`bad(${tag}) hints --help`, String(r.stderr).includes('--help'), r.stderr)
+    check(`bad(${tag}) no state`, fs.existsSync(w.statePath) === false)
+    check(`bad(${tag}) no log`, fs.existsSync(w.logPath) === false)
+    check(`bad(${tag}) no lock`, fs.existsSync(w.lockPath) === false)
+    check(`bad(${tag}) no orca call`, w.calls().length === 0, w.calls())
+    check(`bad(${tag}) memory untouched`, fs.readFileSync(w.memory, 'utf8') === '- 旧要点一条\n')
+  }
+  // 缺值：--config 放前面，--only / --threshold 后面没有值
+  const w1 = cliWorld({ thresholdTokens: 1 })
+  const r1 = runCli(['--config', w1.cfgPath, '--only'], w1.env)
+  check('bad(missing --only value) exit 2', r1.status === 2, r1.status)
+  check('bad(missing --only value) no writes', !fs.existsSync(w1.statePath) && !fs.existsSync(w1.logPath))
+  const w2 = cliWorld({ thresholdTokens: 1 })
+  const r2 = runCli(['--config', w2.cfgPath, '--threshold'], w2.env)
+  check('bad(missing --threshold value) exit 2', r2.status === 2, r2.status)
+  check('bad(missing --threshold value) no writes', !fs.existsSync(w2.statePath) && !fs.existsSync(w2.logPath))
 })
 
 // ================================================================ 跑

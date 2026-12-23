@@ -23,12 +23,15 @@
 | `--once` | 立即跑一轮后退出（手动验收/排障）。它同样会推进 `lastCheckAt`（见 §5 尾注）。 |
 | `--dry-run` | 只量只打印判定：**零写盘零副作用**（不发 `orca agent send`、不写记忆、不发微信、不占锁、不写 state/log）。 |
 | `--check-only` | 供 Orca automation 的 `--precheck` 用：超阈值且没有跳过条件 → `exit 0`；否则 `exit 1`（内部错误 `2`）。同样零副作用。 |
-| `--only <inbox\|mailbox\|home>` | 只处理一个会话。 |
-| `--threshold <n>` | 临时覆盖阈值（不写回配置）。 |
+| `--only <inbox\|mailbox\|home>` | 只处理一个会话。**只接受这三个值**（大小写不敏感；支持 `--only=inbox` 等号写法）；其它值（含拼写错误、`inbox,home` 这种多值）→ **参数错误**：stderr 报错 + 提示 `--help`，退出码 `2`，**不做任何动作、不写 state/log/锁**。 |
+| `--threshold <n>` | 临时覆盖阈值（不写回配置）。**必须是正整数**（`1e3` 这种能解析成整数的写法也接受）；`abc`/`10万`/`0`/`-5`/`1.5` 等 → **参数错误**，退出码 `2`，同样零动作零写盘。 |
 | `--config <path>` | 配置文件路径，默认脚本同目录的 `session-patrol.json`。 |
 | `--help` | 帮助。 |
 
-退出码：`0` 正常 / `1` 压缩失败或 `--check-only` 不满足或 state 写失败 / `2` 内部错误。
+退出码：`0` 正常 / `1` 压缩失败或 `--check-only` 不满足或 state 写失败 / `2` **参数错误或内部错误**。
+
+> 参数错误（上面 `--only` / `--threshold` 的非法值）在**读配置之前**就退出：不读配置、不建 io、
+> 不写 `state`/日志/锁、不调用任何 `orca` 命令 —— 所以「参数写错」绝不会变成「对三个会话动手」。
 
 三个会话（同一套规则、同一阈值、同一间隔）：
 
@@ -53,7 +56,7 @@
 | `enabled` | `true` | 总开关；`false` = 整轮跳过（`skipped` + `round_skipped` 日志） |
 | `thresholdTokens` | `100000` | 阈值（严格大于才算超） |
 | `intervalHours` | `8` | 巡检间隔（`--due` 用） |
-| `orcaBin` | `orca` | Orca CLI 可执行文件（PATH 里能直接跑 `orca` 时留空/写 `orca`；否则写绝对路径） |
+| `orcaBin` | `orca` | Orca CLI 可执行文件（PATH 里能直接跑 `orca` 时留空/写 `orca`；否则写绝对路径）。也可以指向一个 `.mjs`/`.js` **包装器**（用当前 `node` 执行它；自测与特殊部署用，`tests/smoke-patrol.mjs` 的 CLI 用例就是这么做的） |
 | `orcaDbPath` | 空 = `%APPDATA%\orca\agent-session-domain.db`（或 `ORCA_USER_DATA_PATH`） | Orca 会话库（只读） |
 | `botName` | 空（优先取 `hub.json.inbound.dispatch.botName`） | 微信总机 bot 名 |
 | `hubDir` | 配置文件所在目录 | 中台部署目录 |
@@ -288,6 +291,11 @@ node session-patrol.mjs --once --config <部署目录>/session-patrol.json
 
 # ④ 供 automation --precheck
 node session-patrol.mjs --check-only --config <部署目录>/session-patrol.json   # exit 0 = 该跑
+
+# ⑤ 参数写错必须“拒绝执行”，而不是退回默认（exit 2，零动作零写盘）
+node session-patrol.mjs --dry-run --only inbx --config <部署目录>/session-patrol.json   # exit 2
+node session-patrol.mjs --dry-run --threshold abc --config <部署目录>/session-patrol.json # exit 2
+node session-patrol.mjs --dry-run --only inbox --threshold 1 --config <部署目录>/session-patrol.json  # exit 0，只涉及 inbox
 ```
 
 压缩成功后应看到：`session-compact-state.json` 的 `lastRequest.outcome=success`；
@@ -327,6 +335,9 @@ node session-patrol.mjs --check-only --config <部署目录>/session-patrol.json
    本文件只按契约投递与轮询。`compact.extensionPath` 默认就指向该路径，**扩展没装时巡检会直接
    `extension_missing`（不往会话发标记，避免白烧 token）**，所以部署时请先装扩展或显式改这个键。
 7. **压缩成本**：一次压缩 = 一次大输入摘要调用（10 万+ token 时按百万级输入计费），首轮建议只开一个会话。
+8. **CLI 参数校验（修复轮 2）**：`--only` 只认 `inbox|mailbox|home`（大小写不敏感）、`--threshold` 只认正整数，
+   非法值一律 exit `2` 且零副作用。`tests/smoke-patrol.mjs` 用 fake Orca 包装器 + 假 Orca 会话库跑**真实 CLI**
+   覆盖了「未超阈值 → noop 且无任何动作」「`--only inbox/home` 只碰指定会话」「非法参数 exit 2 且零写盘」。
 
 ## 12. 调度落点（归 WP-D）
 

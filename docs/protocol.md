@@ -22,6 +22,7 @@ append-only JSONL。每个 `id` 的最后一行代表当前状态（last-wins）
 | `origin` | **闸门**：`hub` / `watchdog` / `gateway` 之一；缺失或其它值 → `rejected` |
 | `clientId` | 分段时每段派生 `<clientId>-p<n>` |
 | `ref` / `type` / `gateId` / `project` / `title` | 元数据，透传/审计用；hub 不把 `title` 发出去 |
+| `media` | **可选**，出站媒体数组，见 §1.5；带 `media` 时 `body` 可为空 |
 
 **重要**：`title` 不进入微信文本；想让手机上看到标题，请把标题写进 `body` 的第一行。
 
@@ -41,6 +42,7 @@ append-only JSONL。每个 `id` 的最后一行代表当前状态（last-wins）
 | `dedupeCount` | 状态行 | 已合并的同类条数（决定 `(+N 条同类)` 后缀） |
 | `mergedInto` | `deduped` | 主消息 id |
 | `dryRun` | 状态行 | 是否 dry-run |
+| `mediaName` / `mediaBytes` / `mediaKind` | 媒体行的 `sending` / `delivered` / `given_up` / `throttled` | 审计用：文件 **basename**、字节数、`image`。**绝不出现在状态行里的绝对路径** |
 
 ### 1.3 状态机
 
@@ -69,6 +71,46 @@ queued ──(可发)──> sending ──(成功)──> delivered(messageId)
 - **合并延迟**：新消息先等 `coalesceMs`（默认 3s），让同 `dedupeKey` 的突发行到齐后再判定合并/发送。
 - **去重**：`dedupeWindowMs`（默认 30 分钟）内，同一 `dedupeKey` 的第二条起记 `deduped`；主消息发送（或已送达后到达的同类）末尾追加 ` (+N 条同类)`。
 - **退避**：失败后按 `backoffBaseMs × 2^(attempt-1)` 退避，封顶 `backoffMaxMs`；`throttled(notBefore, reason="backoff")` 到期后写 `retried` 再发。
+
+### 1.5 媒体出站（`media` 字段）
+
+首行**只多一个可选字段** `media`：
+
+```json
+{
+  "id":"msg_…","level":"P1","project":"微信中台","ref":"inbound:<mid>","type":"reply",
+  "dedupeKey":"wechat-inbound-reply:<mid>","title":"","body":"",
+  "origin":"gateway","createdAt":"…","state":"queued","clientId":"hub-…",
+  "media":[{"path":"<绝对路径，发送白名单目录内>","mime":"image/jpeg","kind":"image"}]
+}
+```
+
+规则（按顺序）：
+
+1. **形状**：`media` 可选数组；元素为 `{path: string(必填), mime: string(可选，空串=由扩展名推断), kind: 'image'(MVP 唯一值)}`。中台只做「数组 + 截断 + 白名单字段清洗」，不解析任何线上形状。
+2. **条数**：`media.length > media.maxItemsPerMessage`（默认 1）→ 首行即 `given_up(reason:"media_too_many")`，不发送、不消耗配额。
+3. **body 可空**：`media` 存在时 `body` 缺省/空字符串合法（不走 `body_empty`）。无 `media` 的行行为不变。
+4. **不拆段**：`splitParts` / `maxCharsPerMessage` 只作用于 `body`；`media` 不参与分段。媒体行 `body` 非空且超 `maxCharsPerMessage` → `given_up(reason:"media_text_too_long")`（MVP 不把一张图拆成多段，也不重复发同一张图）。
+5. **发送前预检**（全部在 hub 侧完成，不通过即 `given_up`，不落发送日志原文）：
+   - `media.allowDirs`：文件 **realpath** 必须落在其中一条的 realpath 之下（`..` 段、非绝对路径、符号链接逃逸全部 `media_not_allowed`）；
+   - `media.allowedExt`（小写比较）→ 否则 `media_bad_ext`；
+   - `media.maxBytes` → 否则 `media_too_large`；文件不存在 → `media_not_found`。
+6. **一次调用 = 一次尝试**：hub 对媒体行**绝不自动重试**。失败一律 `given_up`，reason 分类表见 `docs/adapter-api.md` §1.7；成功写 `delivered`（带 `messageId`）。
+7. **风控节流**（唯一会产生 `throttled` 的媒体状态）：`media.quotaPerHour`（默认 6，0=不限）→ `throttled(reason:"media_quota")`；`media.minSendIntervalMs`（默认 60000，独立于 `minSendIntervalMs`）→ `throttled(reason:"media_min_interval")`。配额只计「真的调了 `sendMedia`」的次数。
+8. **崩溃恢复**：进程死在发送中（最后一行是 `sending`）时，媒体行恢复为 `given_up(reason:"media_stale")`，**不重发**（无法确认图是否已发出，重发会让主人收到两张）。纯文本行的 stale `sending` 仍是原来的 `retried` 行为。
+9. **脱敏**：`sending` / `delivered` / `given_up` / `throttled` 行可带 `mediaName`（`path.basename`）、`mediaBytes`（数字）、`mediaKind`；**禁止**出现 `path` 原值。`media[].path` 只存在于首行（生产者写的本地数据文件，与 `body` 原文同级）。
+10. **旧行兼容**：无 `media` 的老行=纯文本，行为一字不变。
+
+媒体行的状态机：
+
+```
+queued ──> sending ──(成功)──> delivered(messageId, mediaName/mediaBytes/mediaKind)
+   │          └─(任何失败)──> given_up(reason=media_*)
+   ├─(媒体配额/间隔未到)──> throttled(reason="media_quota"|"media_min_interval")
+   └─(预检不通过)──> given_up(reason=media_not_allowed|media_not_found|media_bad_ext|media_too_large|media_too_many|media_text_too_long)
+```
+
+对应的 `hub.json` 键：`media.dir`（媒体目录，env `WECHAT_HUB_MEDIA_DIR` 覆盖）、`media.timeoutMs`（默认 90000）、`media.minSendIntervalMs`（60000）、`media.quotaPerHour`（6）、`media.allowDirs`（默认 `[]` = 媒体发送关闭）、`media.maxBytes`（10485760）、`media.allowedExt`（6 个图片扩展名）、`media.maxItemsPerMessage`（1）。
 
 ## 2. `hub-log.jsonl`
 

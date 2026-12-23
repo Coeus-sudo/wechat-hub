@@ -367,6 +367,14 @@ export function logEvents(ctx, event) {
   return readJsonl(ctx.cfg.logPath).filter((r) => r.event === event);
 }
 
+// Rewrite hub.json after mkTmpContext (e.g. media.allowDirs points at ctx.files.media,
+// which only exists once the context is built).
+export function patchConfig(ctx, patch) {
+  ctx.cfg = { ...ctx.cfg, ...patch };
+  writeFileEnsured(ctx.cfgPath, JSON.stringify(ctx.cfg, null, 2) + '\n');
+  return ctx.cfg;
+}
+
 // ------------------------------------------------------------- misc assertions
 export function makeChecker() {
   const state = { pass: 0, failures: [] };

@@ -35,6 +35,19 @@
   "orcaTerminalTitle": "微信中台",
   "gatewayChatId": "REPLACE_WITH_REQUEST_CHAT_GUID",
   "dryRun": false,
+  "media": {
+    "dir": "C:/path/to/wechat-hub/tmp/wechat-media",
+    "timeoutMs": 90000,
+    "inboundMaxBytes": 20971520,
+    "retainDays": 7,
+    "retainMaxBytes": 536870912,
+    "minSendIntervalMs": 60000,
+    "quotaPerHour": 6,
+    "allowDirs": [],
+    "maxBytes": 10485760,
+    "allowedExt": [".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"],
+    "maxItemsPerMessage": 1
+  },
   "inbound": {
     "enabled": true,
     "inboxPath": "C:/path/to/wechat-hub/data/inbox.jsonl",

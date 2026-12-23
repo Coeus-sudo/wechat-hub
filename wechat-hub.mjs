@@ -15,6 +15,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { attemptSendMedia, validateSendPath } from './media.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_CONFIG_PATH = path.join(SCRIPT_DIR, 'hub.json');
@@ -48,6 +49,8 @@ const ORCA_PATH = process.env.ORCA_BIN || (process.platform === 'win32' ? 'D:/Pr
 const HANDLE_RE = /^term_[0-9a-fA-F-]{36}$/;
 // --chat 必须是 GUID（G6：为空/非法即拒分发，绝不回退到“新开 chat”或省略该参数）
 const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// 媒体落地目录覆盖（§1.7：路径覆盖，不是信任锚；白名单权限来自配置里的 allowDirs）
+const MEDIA_DIR_OVERRIDE = process.env.WECHAT_HUB_MEDIA_DIR || '';
 // 分发正文临时文件目录（启动时 mkdir，spawn 终态后清理）
 const BODY_DIR = process.env.WECHAT_HUB_BODY_DIR || path.join(SCRIPT_DIR, 'tmp', 'wechat-inbound');
 // RS2 测试逃生门只允许这一个桩目录（SL-5：agent 可写的工作区目录一律不在白名单内；
@@ -128,6 +131,22 @@ const CFG = {
   gatewayChatId: '',
   // P1：入站配置（loadConfig 会把 hub.json.inbound 浅合并进来；嵌套 dispatch 单独合并）
   inbound: { ...INBOUND_DEFAULTS, dispatch: { ...INBOUND_DEFAULTS.dispatch } },
+  // WP1：媒体（hub.json.media 浅合并；env WECHAT_HUB_MEDIA_DIR 覆盖 dir）
+  // 出站预检的 allowDirs/maxBytes/allowedExt/maxItemsPerMessage 与指令集共用同一套
+  // 策略键：部署侧 commands.json.media 落地后由它覆盖这里的默认值（docs/protocol.md §1.5）。
+  media: {
+    dir: path.join(SCRIPT_DIR, 'tmp', 'wechat-media'),
+    timeoutMs: 90000,
+    inboundMaxBytes: 20971520,
+    retainDays: 7,
+    retainMaxBytes: 536870912,
+    minSendIntervalMs: 60000,
+    quotaPerHour: 6,
+    allowDirs: [],
+    maxBytes: 10485760,
+    allowedExt: ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp'],
+    maxItemsPerMessage: 1,
+  },
 };
 
 // ---------------------------------------------------------------- CLI args
@@ -237,6 +256,9 @@ function loadConfig() {
     }
     if (k === 'rateLimits' && j[k] && typeof j[k] === 'object') {
       CFG.rateLimits = { ...CFG.rateLimits, ...j[k] };
+    } else if (k === 'media' && j[k] && typeof j[k] === 'object') {
+      // WP1：media 浅合并（缺键用默认值），未知子键只落值不报错
+      CFG.media = { ...CFG.media, ...j[k] };
     } else if (k === 'inbound' && j[k] && typeof j[k] === 'object') {
       // P1：inbound 整体合并入默认值（缺键用默认值，未知子键只落值不报错）
       const raw = j[k];
@@ -251,6 +273,8 @@ function loadConfig() {
     }
   }
   if (ARGS.dryRun) CFG.dryRun = true;
+  // 环境变量覆盖媒体目录（§1.7）；放最后，优先级最高
+  if (MEDIA_DIR_OVERRIDE) CFG.media.dir = MEDIA_DIR_OVERRIDE;
   // MX3 变体：配置告警等所有键都赋完（logPath 已就位）再落盘，否则会因 logPath 为空而丢日志
   for (const w of warnings) logEvent(w);
   return true;
@@ -373,6 +397,28 @@ function normalizeLevel(raw, replay) {
   if (!replay) logEvent({ event: 'config_error', id: null, reason: 'invalid_level', level: safeStr(raw, 20) });
   return 'P2';
 }
+// WP1（§1.2）：首行 media 只做「数组 + 截断 + 白名单字段清洗」，不解析任何线上形状。
+// 截断条数取 media.maxItemsPerMessage；原始条数另记在 msg.mediaCount 上（media_too_many 判定需要它）。
+function mediaMaxItems() {
+  const n = Number(CFG.media && CFG.media.maxItemsPerMessage);
+  return (Number.isFinite(n) && n >= 1) ? Math.floor(n) : 1;
+}
+function sanitizeMedia(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw.slice(0, mediaMaxItems())) {
+    if (!item || typeof item !== 'object') continue;
+    const p = typeof item.path === 'string' ? safeStr(item.path, 1024) : '';
+    if (!p) continue;
+    out.push({
+      path: p,
+      mime: typeof item.mime === 'string' ? safeStr(item.mime, 64) : '',
+      kind: (typeof item.kind === 'string' && item.kind) ? safeStr(item.kind, 16) : 'image',
+    });
+  }
+  return out;
+}
+
 function newMsg(line, replay) {
   return {
     id: line.id,
@@ -401,6 +447,11 @@ function newMsg(line, replay) {
     origin: typeof line.origin === 'string' ? line.origin : '',
     // ref 同样只存首发行（状态行不重复 ref）；供 applyLine 把 rejected/deduped 写回 refState
     ref: typeof line.ref === 'string' ? line.ref : '',
+    // WP1（§1.2）：出站媒体。media 为清洗后的数组（≤ maxItemsPerMessage），
+    // mediaCount 为原始条数（> 上限即 media_too_many），mediaContextToken 发送时才填。
+    media: sanitizeMedia(line.media),
+    mediaCount: Array.isArray(line.media) ? line.media.length : 0,
+    mediaContextToken: '',
   };
 }
 
@@ -683,6 +734,25 @@ function checkThrottle(level) {
   return { ok: true };
 }
 
+// WP1（§1.7 / 接线点 #17）：媒体专用限流，与文本 checkThrottle 正交（风控缓解）。
+// 媒体超出配额/间隔一律 throttled（不是 failed，不会烧重试预算）：配额按每小时计，
+// 间隔按「上一次真的调了 sendMedia」计。
+const mediaAttempts = [];
+function checkMediaThrottle() {
+  const now = Date.now();
+  const quota = Number(CFG.media && CFG.media.quotaPerHour);
+  const minI = Number(CFG.media && CFG.media.minSendIntervalMs);
+  while (mediaAttempts.length && now - mediaAttempts[0].at > CFG.rateLimitWindowMs) mediaAttempts.shift();
+  if (Number.isFinite(quota) && quota > 0 && mediaAttempts.length >= quota) {
+    return { ok: false, reason: 'media_quota', notBefore: mediaAttempts[0].at + CFG.rateLimitWindowMs + 1000 };
+  }
+  if (Number.isFinite(minI) && minI > 0 && mediaAttempts.length) {
+    const last = mediaAttempts[mediaAttempts.length - 1];
+    if (now - last.at < minI) return { ok: false, reason: 'media_min_interval', notBefore: last.at + minI };
+  }
+  return { ok: true };
+}
+
 // --------------------------------------------------------------- text split
 function buildText(m) {
   let text = m.body || '';
@@ -727,10 +797,18 @@ async function ensureApi() {
     // S3：先静音插件 logger，再 import（logger.js 在模块加载时读这个环境变量），
     // 避免 api.js 的 logger.error 把未脱敏的原始响应体写进 ~/.dsh/weixin/logs/。
     process.env.OPENCLAW_LOG_LEVEL = 'FATAL';
-    api = await import(pathToFileURL(CFG.apiJsPath).href);
-    if (typeof api.sendMessage !== 'function' || typeof api.getConfig !== 'function' || typeof api.getUpdates !== 'function') {
+    const mod = await import(pathToFileURL(CFG.apiJsPath).href);
+    // 3 个必需导出仍是硬不变量（老适配器行为完全不变）
+    if (typeof mod.sendMessage !== 'function' || typeof mod.getConfig !== 'function' || typeof mod.getUpdates !== 'function') {
       throw new Error('api_module_invalid');
     }
+    // WP1（§1.1）：媒体能力只做 typeof 探测，缺谁降级谁（media_unsupported），绝不变必需。
+    // 注意：ESM 模块命名空间对象不可写（sealed），所以拷到普通对象上再加探测位。
+    api = {
+      ...mod,
+      canSendMedia: typeof mod.sendMedia === 'function',
+      canDownloadMedia: typeof mod.downloadMedia === 'function',
+    };
     return api;
   } catch {
     // T6：模块加载/形状错误不是网络错误
@@ -821,16 +899,46 @@ function appendThrottled(m, pn, total, reason, notBeforeMs, extra) {
 }
 
 // RX3：given_up 的唯一写入点。`extra` 承载 part / errcode / attempt 等分段相关字段。
+// WP1：媒体行的审计字段 mediaName/mediaBytes/mediaKind 也走这里（**只 basename，绝无 path**）。
 function giveUp(m, reason, extra) {
   const ex = extra || {};
   const attempt = typeof ex.attempt === 'number' ? ex.attempt : (m.attempt || 0);
   const row = { id: m.id, state: 'given_up', at: isoLocal(), reason, attempt, dedupeCount: m.dedupeCount };
   if (ex.part) row.part = ex.part;
   if (typeof ex.errcode === 'number') row.errcode = ex.errcode;
+  if (ex.mediaName) row.mediaName = ex.mediaName;
+  if (typeof ex.mediaBytes === 'number') row.mediaBytes = ex.mediaBytes;
+  if (ex.mediaKind) row.mediaKind = ex.mediaKind;
   appendOutbox(row);
-  logEvent({ event: 'given_up', id: m.id, level: m.level, reason, attempt, ...(ex.part ? { part: ex.part } : {}) });
+  logEvent({
+    event: 'given_up', id: m.id, level: m.level, reason, attempt,
+    ...(ex.part ? { part: ex.part } : {}),
+    ...(ex.mediaName ? { mediaName: ex.mediaName, mediaBytes: typeof ex.mediaBytes === 'number' ? ex.mediaBytes : null, mediaKind: ex.mediaKind || null } : {}),
+  });
   m.state = 'given_up';
   m.notBeforeMs = 0;
+}
+// WP1：媒体行的 given_up（审计字段从 outcome / 首行 media 里抽取，仍不含 path）
+function mediaAuditOf(m, extra) {
+  const ex = extra || {};
+  const first = (Array.isArray(m.media) && m.media.length) ? m.media[0] : null;
+  let name = ex.mediaName || null;
+  if (!name && first) { try { name = path.basename(String(first.path || '')) || null; } catch { name = null; } }
+  return {
+    mediaName: name,
+    mediaBytes: typeof ex.mediaBytes === 'number' ? ex.mediaBytes : null,
+    mediaKind: ex.mediaKind || (first && first.kind) || 'image',
+  };
+}
+function giveUpMedia(m, reason, extra) {
+  const ex = extra || {};
+  const audit = mediaAuditOf(m, ex);
+  giveUp(m, reason, {
+    ...ex,
+    mediaName: audit.mediaName,
+    ...(typeof audit.mediaBytes === 'number' ? { mediaBytes: audit.mediaBytes } : {}),
+    mediaKind: audit.mediaKind,
+  });
 }
 
 async function attemptPart(m, parts, pn) {
@@ -1019,12 +1127,135 @@ function rejectUngated(m) {
   alertOnce('ungated', 'ungated', {}, 3600000);
 }
 
+// WP1（§1.1/§1.2）：出站媒体
+//   - 一次调用 = 一次尝试：失败一律 given_up（reason 按 media 分类），hub 侧绝不重试；
+//   - 媒体行不拆段、不跑 splitParts；body 可空；
+//   - 状态行/日志只写 mediaName（basename）/ mediaBytes / mediaKind，绝不写 path。
+function freshInboundContextToken() {
+  if (inboundContext && (Date.now() - inboundContext.receivedAt) <= CFG.inbound.contextTtlMs) {
+    return inboundContext.token;
+  }
+  return '';
+}
+function writeMediaSending(m, info) {
+  const attempt = 1;
+  m.state = 'sending';
+  m.attempt = Math.max(m.attempt || 0, attempt);
+  appendOutbox({
+    id: m.id, state: 'sending', at: isoLocal(), attempt,
+    mediaName: info.name, mediaBytes: typeof info.bytes === 'number' ? info.bytes : null,
+    mediaKind: info.kind || 'image', dryRun: CFG.dryRun,
+  });
+  logEvent({
+    event: 'sending', id: m.id, level: m.level, attempt, media: true,
+    mediaName: info.name, mediaBytes: typeof info.bytes === 'number' ? info.bytes : null,
+    mediaKind: info.kind || 'image', mime: info.mime || null,
+    timeoutMs: info.timeoutMs ?? null, dryRun: CFG.dryRun,
+  });
+  // 媒体配额只算「真的调了适配器」的次数（预检失败不消耗）
+  mediaAttempts.push({ at: Date.now() });
+}
+
+async function sendMediaPass(m) {
+  let apiMod = null;
+  try {
+    apiMod = await ensureApi();
+  } catch {
+    logEvent({ event: 'config_error', id: m.id, reason: 'api_module_load_failed', media: true });
+    giveUpMedia(m, 'config_error');
+    return 'given_up';
+  }
+  if (!apiMod.canSendMedia) {
+    // 适配器没导出 sendMedia：降级为 media_unsupported（不崩、不重试、不消耗配额）
+    giveUpMedia(m, 'media_unsupported');
+    return 'given_up';
+  }
+  const th = checkMediaThrottle();
+  if (!th.ok) {
+    // appendThrottled 内部已写 state=throttled 行与 throttled 日志（带 reason/notBefore）
+    appendThrottled(m, null, null, th.reason, th.notBefore);
+    return 'throttled';
+  }
+
+  m.mediaContextToken = freshInboundContextToken();
+  let outcome;
+  if (CFG.dryRun) {
+    // dry-run 不调适配器，但仍走同一套白名单校验（否则测试与真机行为会分叉）
+    const first = m.media[0];
+    const v = validateSendPath(first.path, CFG.media.allowDirs, CFG.media.maxBytes, CFG.media.allowedExt);
+    if (!v.ok) {
+      giveUpMedia(m, v.reason);
+      return 'given_up';
+    }
+    let name = null;
+    try { name = path.basename(v.abs); } catch { name = null; }
+    const info = { name, bytes: v.bytes, kind: first.kind || 'image', mime: v.mime, timeoutMs: null };
+    writeMediaSending(m, info);
+    outcome = { ok: true, reason: null, messageId: `dryrun:${m.id}:1:media`, ...info, ret: 0, errcode: null };
+  } else {
+    outcome = await attemptSendMedia({
+      api: apiMod, m, acct: ACCT, cfg: CFG, judge: judgeResponse,
+      onAttempt: (info) => writeMediaSending(m, info),
+    });
+  }
+
+  const media = {
+    mediaName: outcome.name || null,
+    ...(typeof outcome.bytes === 'number' ? { mediaBytes: outcome.bytes } : {}),
+    mediaKind: outcome.kind || 'image',
+  };
+  if (outcome.ok) {
+    appendOutbox({
+      id: m.id, state: 'delivered', at: isoLocal(), attempt: 1,
+      messageId: outcome.messageId, ...media,
+      ret: outcome.ret ?? null, errcode: outcome.errcode ?? null, dryRun: CFG.dryRun,
+    });
+    m.state = 'delivered';
+    m.messageId = outcome.messageId;
+    m.messageIds = [outcome.messageId];
+    m.notBeforeMs = 0;
+    m.lastThrottleReason = '';
+    logEvent({
+      event: CFG.dryRun ? 'dry_run_send' : 'delivered', id: m.id, level: m.level, attempt: 1,
+      media: true, ...media, messageId: outcome.messageId,
+      textLen: Array.from(String(m.body || '')).length, dedupeCount: m.dedupeCount, dryRun: CFG.dryRun,
+    });
+    return 'delivered';
+  }
+
+  // 媒体失败一律终态（given_up），hub 不重试
+  if (outcome.reason === 'auth_invalid') {
+    logEvent({ event: 'auth_invalid', id: m.id, errcode: -14, reason: 'session_timeout', media: true });
+  }
+  STATE.lastError = {
+    at: isoLocal(), id: m.id, reason: outcome.reason,
+    ret: outcome.ret ?? null, errcode: outcome.errcode ?? null, httpStatus: outcome.httpStatus ?? null,
+  };
+  writeState();
+  giveUpMedia(m, outcome.reason, { ...media, ...(typeof outcome.errcode === 'number' ? { errcode: outcome.errcode } : {}) });
+  return 'given_up';
+}
+
 async function processMessage(m) {
   if (m.inFlight) return 'busy';
   // P2（契约 §2.1 / 安全 S1）：出站闸门。每次进 processMessage 都重算（origin 不可变、结果稳定），
   // 不缓存到 m 上 —— 被“复活”或重入的行也必然重新过闸。位置在 body 检查与 checkThrottle 之前：
   // 被拒行不消耗限流配额、不写 retried/sending、不影响其它行（rejectUngated 内全隔离）。
   if (GATE_ENABLED && !ORIGIN_ALLOWLIST.has(m.origin)) { rejectUngated(m); return 'rejected'; }
+  const isMedia = Array.isArray(m.media) && m.media.length > 0;
+  if (isMedia) {
+    // WP1（§1.2）：媒体行不走 body_empty / body_too_long / splitParts
+    if ((m.mediaCount || m.media.length) > mediaMaxItems()) { giveUpMedia(m, 'media_too_many'); return 'given_up'; }
+    if (m.body && Array.from(m.body).length > CFG.maxCharsPerMessage) { giveUpMedia(m, 'media_text_too_long'); return 'given_up'; }
+    m.inFlight = true;
+    inflight = m;
+    try {
+      return await sendMediaPass(m);
+    } finally {
+      m.inFlight = false;
+      inflight = null;
+    }
+  }
   // CX8 / S4：空正文与超长正文整条拒收——不截断、不消耗发送配额
   if (!m.body || !String(m.body).trim()) { giveUp(m, 'body_empty'); return 'given_up'; }
   if (Array.from(m.body).length > CFG.maxBodyChars) { giveUp(m, 'body_too_long'); return 'given_up'; }
@@ -1093,6 +1324,14 @@ function recoverStalePass() {
     if (m.inFlight || inflight === m) continue; // 本进程正在发的不算 stale
     const staleMs = now - (m.lastAt || 0);
     if (staleMs <= CFG.staleSendingMs) continue;
+    // WP1：媒体行崩溃恢复不重发。一次调用 = 一次尝试，且崩溃时无法知道图是否已发出，
+    // 重发会重复上传同一张图（风控 + 主人手机收到两张）。宁可漏一次 —— 落消耗终态 given_up。
+    if (Array.isArray(m.media) && m.media.length) {
+      logEvent({ event: 'recover', id: m.id, reason: 'media_stale', staleMs, media: true });
+      giveUpMedia(m, 'media_stale', {});
+      ids.push(m.id);
+      continue;
+    }
     m.state = 'retried';
     m.notBeforeMs = 0;
     m.retryReason = 'restart_recover';
@@ -1382,13 +1621,17 @@ function newAlertId() {
     `${Math.floor(Math.random() * 0xffff).toString(16).padStart(4, '0')}`;
 }
 // P2（复杂度 S9）：hub 内部出站首发行集中构造器——origin:'hub' 只在这里出现一次。
-function hubOutboundRow({ level, ref, type, dedupeKey, title, body }) {
+function hubOutboundRow({ level, ref, type, dedupeKey, title, body, origin = 'hub', media }) {
   const id = newAlertId();
-  return {
+  const row = {
     id, level, project: '微信中台', ref, type, gateId: '', dedupeKey,
     title, body, createdAt: isoLocal(), state: 'queued', clientId: `hub-${id.slice(4)}`,
-    origin: 'hub',
+    origin,
   };
+  // WP1（§1.2）：只有真的带了媒体才写 media 字段（旧行为一字不变）
+  const clean = sanitizeMedia(media);
+  if (clean.length) row.media = clean;
+  return row;
 }
 function enqueueInboundAlert(level, title, body, kind) {
   try {

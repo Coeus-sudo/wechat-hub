@@ -18,7 +18,7 @@ import { DatabaseSync } from 'node:sqlite'
 import {
   CONFIG_DEFAULTS, MEMORY_PROMPT, CHAT_KEYS, LOG_ROTATE_BYTES,
   safeStr, hash8, iso, stampCompact, isGuid,
-  normalizeConfig, usageTotal, parseSessionJsonl, overThreshold, isSameLocalDay, isDue, nextDueAt,
+  normalizeConfig, usageTotal, parseSessionJsonl, overThreshold, effectiveThreshold, isSameLocalDay, isDue, nextDueAt,
   compactionObservedAfter,
   stateMatchesRequest, verifyUsageDrop, compactVerified, makeRunId, buildMarkerText,
   itemsBusy, agentsBusy, workersBusy, hubPending, hubJustRestarted, evalGlobalSkips,
@@ -451,6 +451,73 @@ test('config 校验：非法值退默认 + 未知键只告警', () => {
   check('cfg.memory default on', ok.cfg.memory.enabled === true)
   check('cfg.notify default', ok.cfg.notify.enabled === true && ok.cfg.notify.urgency === 'normal' && ok.cfg.notify.alertUrgency === 'high')
   check('cfg.limits default', ok.cfg.limits.maxActionsPerRun === 1 && ok.cfg.limits.maxConsecutiveFails === 3 && ok.cfg.limits.minUptimeMs === 600000)
+})
+
+test('config 校验：会话级 thresholdTokens（收 10 万 / 发 30 万 / 主 50 万）', () => {
+  const { cfg, warnings } = normalizeConfig({
+    thresholdTokens: 100000,
+    chats: {
+      inbox: { thresholdTokens: 100000 },
+      mailbox: { thresholdTokens: 300000 },
+      home: { thresholdTokens: 500000 },
+    },
+  }, { configPath: path.join(tmpdir('cfg-chat'), 'session-patrol.json'), env: {} })
+  check('cfg.chat inbox threshold', cfg.chats.inbox.thresholdTokens === 100000)
+  check('cfg.chat mailbox threshold', cfg.chats.mailbox.thresholdTokens === 300000)
+  check('cfg.chat home threshold', cfg.chats.home.thresholdTokens === 500000)
+  check('cfg.chat warnings empty', warnings.length === 0, warnings)
+  check('threshold.inbox', effectiveThreshold(cfg, 'inbox') === 100000)
+  check('threshold.mailbox', effectiveThreshold(cfg, 'mailbox') === 300000)
+  check('threshold.home', effectiveThreshold(cfg, 'home') === 500000)
+  check('threshold.override', effectiveThreshold(cfg, 'mailbox', 12345) === 12345)
+
+  const fallback = normalizeConfig({ thresholdTokens: 100000 }, { configPath: path.join(tmpdir('cfg-chat2'), 'session-patrol.json'), env: {} }).cfg
+  check('threshold.fallback', effectiveThreshold(fallback, 'mailbox') === 100000)
+  const bad = normalizeConfig({
+    thresholdTokens: 100000,
+    chats: { inbox: { thresholdTokens: -1 }, mailbox: { thresholdTokens: 'abc' }, home: { thresholdTokens: 0 } },
+  }, { configPath: path.join(tmpdir('cfg-chat3'), 'session-patrol.json'), env: {} })
+  const reasons = bad.warnings.map((w) => `${w.key}:${w.reason}`)
+  check('cfg.chat warn inbox', reasons.includes('chats.inbox.thresholdTokens:invalid_value'), reasons)
+  check('cfg.chat warn mailbox', reasons.includes('chats.mailbox.thresholdTokens:invalid_value'), reasons)
+  check('cfg.chat warn home', reasons.includes('chats.home.thresholdTokens:invalid_value'), reasons)
+  check('cfg.chat bad fallback', effectiveThreshold(bad.cfg, 'inbox') === 100000
+    && effectiveThreshold(bad.cfg, 'mailbox') === 100000
+    && effectiveThreshold(bad.cfg, 'home') === 100000)
+})
+
+test('runRound: 分会话阈值判定（收 10 万 / 发 30 万 / 主 50 万）', async () => {
+  const config = {
+    thresholdTokens: 100000,
+    chats: {
+      inbox: { thresholdTokens: 100000 },
+      mailbox: { thresholdTokens: 300000 },
+      home: { thresholdTokens: 500000 },
+    },
+  }
+  const h1 = makeHarness({
+    tokens: { [GUID_INBOX]: 150000, [GUID_MAILBOX]: 250000, [GUID_HOME]: 450000 },
+    config,
+  })
+  const r1 = await runRound({ cfg: h1.cfg, io: h1.io, mode: 'dry_run' })
+  const d1 = Object.fromEntries(r1.chats.map((c) => [c.key, c]))
+  check('perchat.r1 outcome', r1.outcome === 'compact_candidate', r1.outcome)
+  check('perchat.r1 inbox compact', d1.inbox.decision === 'compact' && d1.inbox.thresholdTokens === 100000, d1.inbox)
+  check('perchat.r1 mailbox ok', d1.mailbox.decision === 'ok' && d1.mailbox.thresholdTokens === 300000, d1.mailbox)
+  check('perchat.r1 home ok', d1.home.decision === 'ok' && d1.home.thresholdTokens === 500000, d1.home)
+
+  const h2 = makeHarness({
+    tokens: { [GUID_INBOX]: 100000, [GUID_MAILBOX]: 300001, [GUID_HOME]: 500001 },
+    config,
+  })
+  const r2 = await runRound({ cfg: h2.cfg, io: h2.io, mode: 'dry_run' })
+  const d2 = Object.fromEntries(r2.chats.map((c) => [c.key, c]))
+  check('perchat.r2 inbox equal ok', d2.inbox.decision === 'ok', d2.inbox)
+  check('perchat.r2 mailbox compact', d2.mailbox.decision === 'compact', d2.mailbox)
+  check('perchat.r2 home compact', d2.home.decision === 'compact', d2.home)
+
+  const r3 = await runRound({ cfg: h2.cfg, io: h2.io, mode: 'dry_run', thresholdOverride: 600000 })
+  check('perchat.override all ok', r3.chats.every((c) => c.decision === 'ok' && c.thresholdTokens === 600000), r3.chats)
 })
 
 test('safeStr / hash8 / sanitizeFields 脱敏', () => {
@@ -1356,7 +1423,7 @@ process.stdout.write(JSON.stringify({ id: 'fake', ok: true, result: {} }) + '\\n
 `
 
 // 一个完整的假世界：hub.json / hub-state.json / MEMORY.md / fake Orca DB + session jsonl / fake orca
-function cliWorld({ thresholdTokens = 200000 } = {}) {
+function cliWorld({ thresholdTokens = 200000, chatsConfig, usageByKey } = {}) {
   const dir = tmpdir('cli-world')
   const hub = path.join(dir, 'hub')
   const sessionsDir = path.join(dir, 'sessions')
@@ -1367,9 +1434,10 @@ function cliWorld({ thresholdTokens = 200000 } = {}) {
   const sessions = {}
   for (const [key, id] of Object.entries(ids)) {
     const file = path.join(sessionsDir, `s-${key}.jsonl`)
+    const usage = usageByKey && usageByKey[key] !== undefined ? usageByKey[key] : 50000
     fs.writeFileSync(file, [
       JSON.stringify({ type: 'message', message: { role: 'user', content: 'hi' } }),
-      JSON.stringify({ type: 'message', message: { role: 'assistant', usage: { totalTokens: 50000 } } }),
+      JSON.stringify({ type: 'message', message: { role: 'assistant', usage: { totalTokens: usage } } }),
     ].join('\n') + '\n', 'utf8')
     sessions[id] = file
   }
@@ -1414,6 +1482,7 @@ function cliWorld({ thresholdTokens = 200000 } = {}) {
     orcaBin: shim,
     orcaDbPath: dbPath,
     thresholdTokens,
+    ...(chatsConfig ? { chats: chatsConfig } : {}),
     compact: { timeoutSec: 5, pollIntervalMs: 1000, extensionPath: extPath },
     memory: { enabled: true, timeoutSec: 5 },
   }, null, 2) + '\n', 'utf8')
@@ -1468,6 +1537,36 @@ test('CLI: 未超阈值 → 什么都不做（真实进程 + fake 数据源）',
   check('under.round_noop logged', logs.some((l) => l.event === 'round_noop'))
   check('under.memory untouched', fs.readFileSync(w.memory, 'utf8') === '- 旧要点一条\n')
   check('under.lock released', fs.existsSync(w.lockPath) === false)
+})
+
+test('CLI: 分会话阈值（收 10 万 / 发 30 万 / 主 50 万）与 --threshold 覆盖', () => {
+  const chats = {
+    inbox: { thresholdTokens: 100000 },
+    mailbox: { thresholdTokens: 300000 },
+    home: { thresholdTokens: 500000 },
+  }
+  const w = cliWorld({ thresholdTokens: 100000, chatsConfig: chats, usageByKey: { inbox: 150000, mailbox: 250000, home: 450000 } })
+  const r = runCli(['--dry-run', '--config', w.cfgPath], w.env)
+  check('perchat.cli exit 0', r.status === 0, { status: r.status, stderr: String(r.stderr).slice(0, 200) })
+  const out = String(r.stdout)
+  check('perchat.cli inbox', /dry-run inbox .*threshold=100000 decision=compact/.test(out), out)
+  check('perchat.cli mailbox', /dry-run mailbox .*threshold=300000 decision=ok/.test(out), out)
+  check('perchat.cli home', /dry-run home .*threshold=500000 decision=ok/.test(out), out)
+
+  const w2 = cliWorld({ thresholdTokens: 100000, chatsConfig: chats, usageByKey: { inbox: 100000, mailbox: 300001, home: 500001 } })
+  const r2 = runCli(['--dry-run', '--config', w2.cfgPath], w2.env)
+  const out2 = String(r2.stdout)
+  check('perchat.cli2 exit 0', r2.status === 0, { status: r2.status, stderr: String(r2.stderr).slice(0, 200) })
+  check('perchat.cli2 inbox', /dry-run inbox .*threshold=100000 decision=ok/.test(out2), out2)
+  check('perchat.cli2 mailbox', /dry-run mailbox .*threshold=300000 decision=compact/.test(out2), out2)
+  check('perchat.cli2 home', /dry-run home .*threshold=500000 decision=compact/.test(out2), out2)
+
+  const r3 = runCli(['--dry-run', '--config', w2.cfgPath, '--threshold', '600000'], w2.env)
+  const out3 = String(r3.stdout)
+  check('perchat.cli override', r3.status === 0
+    && /dry-run inbox .*threshold=600000 decision=ok/.test(out3)
+    && /dry-run mailbox .*threshold=600000 decision=ok/.test(out3)
+    && /dry-run home .*threshold=600000 decision=ok/.test(out3), out3)
 })
 
 test('CLI: --only inbox 只作用于收信箱（含 --dry-run 合法值退出 0）', () => {

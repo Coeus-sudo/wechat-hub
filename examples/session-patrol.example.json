@@ -33,22 +33,25 @@
     "alertUrgency": "high"
   },
   "limits": {
-    "maxActionsPerRun": 1,
+    "maxActionsPerRun": 3,
     "maxConsecutiveFails": 3,
     "minUptimeMs": 600000
   },
   "chats": {
     "inbox": {
       "label": "收信箱",
-      "enabled": true
+      "enabled": true,
+      "thresholdTokens": 100000
     },
     "mailbox": {
       "label": "发信箱",
-      "enabled": true
+      "enabled": true,
+      "thresholdTokens": 300000
     },
     "home": {
       "label": "主聊天",
-      "enabled": true
+      "enabled": true,
+      "thresholdTokens": 500000
     }
   },
   "rotate": {

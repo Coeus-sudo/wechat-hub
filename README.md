@@ -203,6 +203,7 @@ tests/smoke.mjs            无网络冒烟测试
 - [安全模型](docs/security.md)
 - [适配器接口](docs/adapter-api.md)
 - [Windows / Orca 部署（含微信总机）](docs/deployment-orca-windows.md)
+- [会话上下文大小检查](docs/context-size.md)
 
 ## English summary
 

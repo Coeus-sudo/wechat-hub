@@ -108,6 +108,14 @@ function makeHarness(opts = {}) {
     configPath: path.join(hubDir, 'session-patrol.json'),
     env: { APPDATA: path.join(dir, 'appdata'), ORCA_USER_DATA_PATH: path.join(dir, 'appdata', 'orca') },
   })
+  // 默认给一个“已安装的扩展”文件；opts.extensionPath === '' 用来测 extension_missing
+  const extPath = path.join(hubDir, 'session-compact.ts')
+  if (opts.extensionPath === undefined) {
+    fs.writeFileSync(extPath, '// fake extension (tests)\n', 'utf8')
+    cfg.compact.extensionPath = extPath
+  } else {
+    cfg.compact.extensionPath = opts.extensionPath
+  }
 
   // ---- fake io
   const realIo = createSystemIo(process.env)
@@ -140,7 +148,10 @@ function makeHarness(opts = {}) {
       const tokens = (opts.tokens || {})[sessionId]
       if (tokens === undefined) return { ok: false, reason: 'usage_unknown' }
       if (tokens === null) return { ok: false, reason: 'native_id_untrusted' }
-      return { ok: true, tokens, messages: 10, compactions: 0 }
+      const base = { ok: true, tokens, messages: 10, lines: 100, lastCompaction: null }
+      // 标记发出之后，模拟 pi 在本次请求后新增了一条 compaction 条目（行号兜底判定）
+      if (harness.afterMarker) return { ...base, lines: 120, lastCompaction: { line: 110, at: '' } }
+      return base
     },
     run: async (argv, o) => {
       calls.push(argv)
@@ -187,6 +198,7 @@ function makeHarness(opts = {}) {
         return { ok: true, code: 0, stdout: envelope({ requestId: 'req-memory-1' }), stderr: '' }
       }
       harness.lastMarker = text
+      harness.afterMarker = true
       return { ok: true, code: 0, stdout: envelope({ requestId: 'req-compact-1' }), stderr: '' }
     }
     if (argv[1] === 'agent' && argv[2] === 'wait') {
@@ -273,13 +285,19 @@ test('overThreshold: 严格大于（= 不动手）', () => {
 })
 
 // ================================================================ 六条跳过
-test('S1 itemsBusy: 降级判定（wait != null 且未关闭）', () => {
+test('S1 itemsBusy: needs_you 必须跳过（真实枚举 pin）', () => {
+  // 2026-12-23 生产只读实测：开放 item 的 status 只有 planned / needs_you，wait 全为 null。
   check('items.none', itemsBusy([]) === false)
   check('items.planned-no-wait', itemsBusy([{ status: 'planned', wait: null }]) === false)
+  check('items.needs_you', itemsBusy([{ status: 'needs_you', wait: null }]) === true)
+  check('items.needs_you-uppercase', itemsBusy([{ status: 'NEEDS_YOU', wait: null }]) === true)
   check('items.waiting', itemsBusy([{ status: 'planned', wait: { reason: 'x' } }]) === true)
   check('items.wait-done', itemsBusy([{ status: 'done', wait: { reason: 'x' } }]) === false)
-  check('items.status-in-progress', itemsBusy([{ status: 'in_progress', wait: null }]) === true)
-  check('items.closed', itemsBusy([{ status: 'waiting', wait: { a: 1 }, closed: true }]) === false)
+  check('items.in_progress', itemsBusy([{ status: 'in_progress', wait: null }]) === true)
+  check('items.unknown-status-is-busy', itemsBusy([{ status: 'some_future_state', wait: null }]) === true)
+  check('items.empty-status-idle', itemsBusy([{ status: '', wait: null }]) === false)
+  check('items.closed', itemsBusy([{ status: 'needs_you', wait: { a: 1 }, closed: true }]) === false)
+  check('items.cancelled', itemsBusy([{ status: 'cancelled', wait: null }]) === false)
   check('items.not array', itemsBusy(null) === false)
 })
 
@@ -308,6 +326,7 @@ test('S4/S5/S6/S7', () => {
   check('hub.fresh 5min', hubJustRestarted({ startedAt: '2026-12-23T11:55:00+08:00' }, now, 600000) === true)
   check('hub.fresh 11min', hubJustRestarted({ startedAt: '2026-12-23T11:49:00+08:00' }, now, 600000) === false)
   check('hub.fresh bad startedAt', hubJustRestarted({ startedAt: 'x' }, now, 600000) === false)
+  check('hub.fresh clock skew', hubJustRestarted({ startedAt: '2027-01-01T00:00:00+08:00' }, now, 600000) === true)
   check('sameDay.yes', isSameLocalDay(TODAY, now) === true)
   check('sameDay.yesterday', isSameLocalDay('2026-12-22T23:00:00+08:00', now) === false)
   check('sameDay.empty', isSameLocalDay('', now) === false)
@@ -337,6 +356,7 @@ test('evalGlobalSkips: 全绿 / 各项命中 / 数据源不可读 / 未验证标
   eq('skips.resolve', evalGlobalSkips({ ...base, chatsResolved: false }).reasons, ['resolve_chats'])
   eq('skips.items-unreadable', evalGlobalSkips({ ...base, items: { ok: false } }).reasons, ['items_unreadable'])
   eq('skips.items-busy', evalGlobalSkips({ ...base, items: { ok: true, items: [{ status: 'in_progress', wait: null }] } }).reasons, ['items_busy'])
+  eq('skips.needs-you', evalGlobalSkips({ ...base, items: { ok: true, items: [{ status: 'needs_you', wait: null }] } }).reasons, ['items_busy'])
   eq('skips.agents-unreadable', evalGlobalSkips({ ...base, agents: { ok: false } }).reasons, ['agents_unreadable'])
   eq('skips.agents-busy', evalGlobalSkips({ ...base, agents: { ok: true, agents: [{ orcaSessionId: GUID_INBOX, state: 'working' }] } }).reasons, ['agent_busy'])
   eq('skips.workers-unreadable', evalGlobalSkips({ ...base, workers: { ok: false } }).reasons, ['workers_unreadable'])
@@ -401,12 +421,12 @@ test('config 校验：非法值退默认 + 未知键只告警', () => {
     unknownTop: 1,
     compact: { timeoutSec: -5, bogusKey: true },
     chats: { inbox: { enabled: 'maybe', hubKey: 'inbound.dispatch.chatId' } },
-    rotate: { enabled: 'no', maxCompactFailures: 0 },
+    rotate: { enabled: 'no', maxCompactFailures: 0, cleanTitleFormat: '{label}' },
   }, { configPath: path.join(tmpdir('cfg'), 'session-patrol.json'), env: { APPDATA: 'C:\\REPLACE_WITH_APPDATA' } })
 
   check('cfg.threshold default', cfg.thresholdTokens === CONFIG_DEFAULTS.thresholdTokens, cfg.thresholdTokens)
   check('cfg.interval default', cfg.intervalHours === CONFIG_DEFAULTS.intervalHours, cfg.intervalHours)
-  check('cfg.keepRecent default', cfg.keepRecentTokens === CONFIG_DEFAULTS.keepRecentTokens)
+  check('cfg.keepRecent key removed', cfg.keepRecentTokens === undefined)
   check('cfg.enabled default', cfg.enabled === true)
   check('cfg.timeout default', cfg.compact.timeoutSec === CONFIG_DEFAULTS.compact.timeoutSec)
   check('cfg.chat enabled default', cfg.chats.inbox.enabled === true)
@@ -420,6 +440,8 @@ test('config 校验：非法值退默认 + 未知键只告警', () => {
   check('cfg.warn hubKey', reasons.includes('chats.inbox.hubKey:unknown_key'), reasons)
   check('cfg.warn rotate.enabled type', reasons.includes('rotate.enabled:invalid_type'), reasons)
   check('cfg.warn rotate.maxCompactFailures', reasons.includes('rotate.maxCompactFailures:invalid_value'), reasons)
+  check('cfg.warn cleanTitleFormat removed', reasons.includes('rotate.cleanTitleFormat:unknown_key'), reasons)
+  check('cfg.warn keepRecent unknown', reasons.includes('keepRecentTokens:unknown_key'), reasons)
 
   const ok = normalizeConfig({}, { configPath: path.join(tmpdir('cfg2'), 'session-patrol.json'), env: { APPDATA: 'C:\\REPLACE_WITH_APPDATA' } })
   check('cfg.no warnings when empty', ok.warnings.length === 0, ok.warnings)
@@ -508,6 +530,7 @@ function compactOkRun(harnessBox) {
     if (argv[1] === 'agent' && argv[2] === 'send' && String(argv[4] || '').startsWith('PATROL_COMPACT')) {
       const m = parseMarker(argv[4])
       harnessBox.marker = m
+      harness.afterMarker = true
       harness.writeCompactState({
         lastRequest: {
           chatId: GUID_INBOX, chatLabel: '收信箱', marker: m.marker,
@@ -784,6 +807,7 @@ function unverifiedRun(box, { compactionVisible }) {
     if (argv[1] === 'agent' && argv[2] === 'send' && String(argv[4] || '').startsWith('PATROL_COMPACT')) {
       const m = parseMarker(argv[4])
       box.marker = m
+      harness.afterMarker = true
       harness.writeCompactState({
         lastRequest: {
           runId: m.payload.runId, requestedAt: m.payload.requestedAt,
@@ -881,6 +905,7 @@ test('runRound: 扩展状态 failed → 允许进分支②（开启时）', asyn
     run: ({ argv, harness }) => {
       if (argv[1] === 'agent' && argv[2] === 'send' && String(argv[4] || '').startsWith('PATROL_COMPACT')) {
         const m = parseMarker(argv[4])
+        harness.afterMarker = true
         harness.writeCompactState({ lastRequest: { runId: m.payload.runId, requestedAt: m.payload.requestedAt, outcome: 'failed', tokensBefore: 150000, tokensAfter: 0, usageVerified: false, error: 'session_busy' } })
         return { ok: true, code: 0, stdout: envelope({}), stderr: '' }
       }
@@ -1001,6 +1026,182 @@ test('分支② 关闭（默认）：压缩失败只告警停手', async () => {
   check('rotoff.no backup', fs.readdirSync(h.hubDir).every((f) => !f.startsWith('hub.json.bak-')))
   check('rotoff.no terminal', h.calls.every((a) => a[1] !== 'terminal'))
   check('rotoff.alert high', h.notifies.some((n) => n.urgency === 'high'))
+})
+
+// ================================================================ 修复轮 1（评审 F1/F2/F6/F8/F9/F21/F25）
+const OVER = { [GUID_INBOX]: 150000, [GUID_MAILBOX]: 1000, [GUID_HOME]: 1000 }
+const MEM_PREFIX = MEMORY_PROMPT.slice(0, 6)
+
+test('F2: memory 失败只记 lastAttemptAt，不写 lastActionAt（同日仍可重试）', async () => {
+  const box = { change: false }
+  const h = makeHarness({
+    tokens: { ...OVER },
+    config: { memory: { enabled: true, timeoutSec: 1 } },
+    run: ({ argv, harness }) => {
+      const text = String(argv[4] || '')
+      if (argv[1] === 'agent' && argv[2] === 'send' && text.startsWith(MEM_PREFIX)) {
+        if (box.change) fs.appendFileSync(harness.memoryFile, '- 新要点\n', 'utf8')
+        return { ok: true, code: 0, stdout: envelope({ requestId: 'r-mem' }), stderr: '' }
+      }
+      if (argv[1] === 'agent' && argv[2] === 'send' && text.startsWith('PATROL_COMPACT')) {
+        const m = parseMarker(text)
+        harness.afterMarker = true
+        harness.writeCompactState({ lastRequest: { runId: m.payload.runId, requestedAt: m.payload.requestedAt, outcome: 'success', tokensBefore: 150000, tokensAfter: 30000, usageVerified: false, error: '' } })
+        harness.tokensFor({ [GUID_INBOX]: 30000, [GUID_MAILBOX]: 1000, [GUID_HOME]: 1000 })
+        return { ok: true, code: 0, stdout: envelope({}), stderr: '' }
+      }
+      return undefined
+    },
+  })
+  const first = await runRound({ cfg: h.cfg, io: h.io, mode: 'once' })
+  check('f2.first failed', first.outcome === 'compact_failed', first.outcome)
+  const st1 = h.readState()
+  check('f2.no lastActionAt on failure', !st1.chats.inbox.lastActionAt, st1.chats.inbox.lastActionAt)
+  check('f2.lastAttemptAt set', typeof st1.chats.inbox.lastAttemptAt === 'string' && st1.chats.inbox.lastAttemptAt.length > 0)
+  check('f2.outcome memory', st1.chats.inbox.lastOutcome === 'failed:memory', st1.chats.inbox.lastOutcome)
+  check('f2.log memory_unchanged', h.readLog().some((l) => l.event === 'memory_unchanged'))
+
+  // 同日第二次：S6 不能挡住（lastActionAt 为空），memory 这次有变化 → 压缩成功
+  box.change = true
+  const second = await runRound({ cfg: h.cfg, io: h.io, mode: 'once' })
+  check('f2.retry same day works', second.outcome === 'compact_ok', second.outcome)
+  check('f2.lastActionAt set on success', !!h.readState().chats.inbox.lastActionAt)
+})
+
+test('F9: extension_missing → 不发标记、不写记忆、high 告警；日志不含绝对路径', async () => {
+  const missing = path.join(tmpdir('noext'), 'missing-extension.ts')
+  const h = makeHarness({ tokens: { ...OVER }, extensionPath: missing })
+  const memBefore = fs.readFileSync(h.memoryFile, 'utf8')
+  const res = await runRound({ cfg: h.cfg, io: h.io, mode: 'once' })
+  check('ext.outcome', res.outcome === 'compact_failed', res.outcome)
+  check('ext.no agent send', h.calls.every((a) => !(a[1] === 'agent' && a[2] === 'send')))
+  check('ext.memory untouched', fs.readFileSync(h.memoryFile, 'utf8') === memBefore)
+  check('ext.alert high', h.notifies.some((n) => n.urgency === 'high'))
+  const rec = h.readLog().find((l) => l.event === 'compact_extension_missing')
+  check('ext.log present', !!rec)
+  check('ext.log no abs path', !JSON.stringify(rec).includes(missing))
+  check('ext.log basename only', rec.file === 'missing-extension.ts', rec.file)
+  check('ext.state', h.readState().chats.inbox.lastOutcome === 'failed:extension')
+})
+
+test('F9: 标记投递失败（send_failed）→ 停手 + high 告警', async () => {
+  const h = makeHarness({
+    tokens: { ...OVER },
+    run: ({ argv }) => {
+      if (argv[1] === 'agent' && argv[2] === 'send' && String(argv[4] || '').startsWith('PATROL_COMPACT')) {
+        return { ok: false, code: 1, stdout: '', stderr: 'boom', error: 'send_failed' }
+      }
+      return undefined
+    },
+  })
+  const res = await runRound({ cfg: h.cfg, io: h.io, mode: 'once' })
+  check('send.outcome', res.outcome === 'compact_failed', res.outcome)
+  check('send.state', h.readState().chats.inbox.lastOutcome === 'failed:send', h.readState().chats.inbox.lastOutcome)
+  check('send.alert', h.notifies.some((n) => n.urgency === 'high'))
+})
+
+test('F25: usageVerified=true 但 jsonl 未回落 → 降级 success_unconfirmed（不进分支②）', async () => {
+  const h = makeHarness({
+    tokens: { ...OVER }, // 压缩后“用量”没降（假成功）
+    config: { rotate: { enabled: true, maxCompactFailures: 1, statusPollMs: 1, chatsPollTimeoutMs: 50, hubStartWaitMs: 50 } },
+    run: ({ argv, harness }) => {
+      if (argv[1] === 'agent' && argv[2] === 'send' && String(argv[4] || '').startsWith('PATROL_COMPACT')) {
+        const m = parseMarker(argv[4])
+        harness.afterMarker = true
+        harness.writeCompactState({ lastRequest: { runId: m.payload.runId, requestedAt: m.payload.requestedAt, outcome: 'success', tokensBefore: 150000, tokensAfter: 30000, usageVerified: true, error: '' } })
+        return { ok: true, code: 0, stdout: envelope({}), stderr: '' }
+      }
+      return undefined
+    },
+  })
+  const hubBefore = fs.readFileSync(h.hubJsonPath, 'utf8')
+  const res = await runRound({ cfg: h.cfg, io: h.io, mode: 'once' })
+  check('f25.outcome', res.outcome === 'compact_failed', res.outcome)
+  const st = h.readState()
+  check('f25.unconfirmed', st.chats.inbox.lastOutcome === 'success_unconfirmed', st.chats.inbox.lastOutcome)
+  check('f25.no rotate', fs.readFileSync(h.hubJsonPath, 'utf8') === hubBefore)
+  check('f25.no backup', fs.readdirSync(h.hubDir).every((f) => !f.startsWith('hub.json.bak-')))
+  check('f25.alert high', h.notifies.some((n) => n.urgency === 'high'))
+  check('f25.log verify_mismatch', h.readLog().some((l) => l.event === 'verify_mismatch'))
+  check('f25.log reason', h.readLog().some((l) => l.event === 'compact_unconfirmed' && l.reason === 'usage_verified_but_no_drop'))
+  check('f25.marked handled today', !!st.chats.inbox.lastActionAt)
+  // 同日再跑：S6 挡住（success_unconfirmed 视为已动作过）
+  const again = await runRound({ cfg: h.cfg, io: h.io, mode: 'once' })
+  check('f25.same day skip', again.outcome === 'noop', again.outcome)
+  check('f25.same day reason', again.chats.find((c) => c.key === 'inbox').reason === 'same_day_processed')
+})
+
+test('F6: 两层 pause 写不进去 → 中止 + 告警，不碰中台', async () => {
+  const h = makeHarness({
+    tokens: { ...OVER },
+    config: rotateConfig(),
+  })
+  const realWrite = h.io.writeFileAtomic
+  h.io.writeFileAtomic = (file, text) => (String(file).endsWith('.pause') ? false : realWrite(file, text))
+  const res = await runRound({ cfg: h.cfg, io: h.io, mode: 'once' })
+  check('pause.outcome', res.outcome === 'compact_failed', res.outcome)
+  check('pause.state', h.readState().chats.inbox.lastOutcome === 'rotate_failed:pause', h.readState().chats.inbox.lastOutcome)
+  check('pause.no terminal create', h.calls.every((a) => !(a[1] === 'terminal' && a[2] === 'create')))
+  check('pause.alert high', h.notifies.some((n) => n.urgency === 'high'))
+  check('pause.log', h.readLog().some((l) => l.event === 'rotate_failed' && l.stage === 'pause'))
+})
+
+test('F8: state 写入失败 → state_write_failed + 告警 + 非 0 退出码', async () => {
+  const h = makeHarness({ tokens: { [GUID_INBOX]: 1000, [GUID_MAILBOX]: 1000, [GUID_HOME]: 1000 } })
+  const realWrite = h.io.writeFileAtomic
+  h.io.writeFileAtomic = (file, text) => (file === h.cfg.statePath ? false : realWrite(file, text))
+  const res = await runRound({ cfg: h.cfg, io: h.io, mode: 'once' })
+  check('swf.outcome', res.outcome === 'state_write_failed', res.outcome)
+  check('swf.reason', res.reasons.includes('state_write_failed'))
+  check('swf.log', h.readLog().some((l) => l.event === 'state_write_failed'))
+  check('swf.alert high', h.notifies.some((n) => n.urgency === 'high'))
+  check('swf.exit code', exitCodeFor('once', 'state_write_failed') === 1)
+})
+
+test('F21: state 损坏 → 跳过 + 日限一次告警', async () => {
+  const h = makeHarness({ tokens: { ...OVER } })
+  fs.writeFileSync(h.statePath, '{ this is not json', 'utf8')
+  const first = await runRound({ cfg: h.cfg, io: h.io, mode: 'once' })
+  check('corrupt.outcome', first.outcome === 'skipped', first.outcome)
+  check('corrupt.reason', first.reasons.includes('state_corrupt'))
+  check('corrupt.first alert', h.notifies.length === 1, h.notifies.length)
+  check('corrupt.alert high', h.notifies[0].urgency === 'high')
+  const second = await runRound({ cfg: h.cfg, io: h.io, mode: 'once' })
+  check('corrupt.second skipped', second.outcome === 'skipped')
+  check('corrupt.alert once', h.notifies.length === 1, h.notifies.length)
+  check('corrupt.throttle log', h.readLog().some((l) => l.event === 'alert_throttled'))
+  check('corrupt.state untouched', fs.readFileSync(h.statePath, 'utf8') === '{ this is not json')
+})
+
+test('F7: 通知 -Why 按场景区分', async () => {
+  const ok = makeHarness({ tokens: { ...OVER }, run: ({ argv, harness }) => {
+    if (argv[1] === 'agent' && argv[2] === 'send' && String(argv[4] || '').startsWith('PATROL_COMPACT')) {
+      const m = parseMarker(argv[4])
+      harness.afterMarker = true
+      harness.writeCompactState({ lastRequest: { runId: m.payload.runId, requestedAt: m.payload.requestedAt, outcome: 'success', tokensBefore: 150000, tokensAfter: 30000, usageVerified: false, error: '' } })
+      harness.tokensFor({ [GUID_INBOX]: 30000, [GUID_MAILBOX]: 1000, [GUID_HOME]: 1000 })
+      return { ok: true, code: 0, stdout: envelope({}), stderr: '' }
+    }
+    return undefined
+  } })
+  await runRound({ cfg: ok.cfg, io: ok.io, mode: 'once' })
+  check('why.success', ok.notifies[0].why.includes('已压缩'), ok.notifies[0].why)
+  check('why.success no rotate wording', !ok.notifies[0].why.includes('换新会话'))
+
+  const bad = makeHarness({ tokens: { ...OVER }, config: { memory: { enabled: true, timeoutSec: 1 } }, run: ({ argv }) => {
+    if (argv[1] === 'agent' && argv[2] === 'send' && String(argv[4] || '').startsWith('MEMORY_PROMPT'.slice(0, 0) + '【系统维护')) {
+      return { ok: true, code: 0, stdout: envelope({ requestId: 'r' }), stderr: '' }
+    }
+    return undefined
+  } })
+  await runRound({ cfg: bad.cfg, io: bad.io, mode: 'once' })
+  check('why.failure', bad.notifies[0].why.includes('失败'), bad.notifies[0].why)
+})
+
+test('F9: 成功文案不再声称「保留最近约 N」（以 pi settings 为准）', () => {
+  const text = buildSuccessText({ label: '收信箱', tokensBefore: 150000, tokensAfter: 30000, thresholdTokens: 100000, keepRecentTokens: 20000 })
+  check('text.no fake keepRecent claim', !text.includes('保留最近约'), text)
+  check('text.pi settings', text.includes('pi settings'), text)
 })
 
 // ================================================================ CLI（真实进程，零副作用）

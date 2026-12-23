@@ -44,9 +44,11 @@ const HERE = path.dirname(fileURLToPath(import.meta.url))
 export const LOG_ROTATE_BYTES = 512 * 1024
 export const CHAT_KEYS = ['inbox', 'mailbox', 'home']
 export const CHAT_LABELS = { inbox: '收信箱', mailbox: '发信箱', home: '主聊天' }
-export const CLOSED_ITEM_STATUSES = ['done', 'cancelled', 'closed']
-// 设计报告 §6 S1 的「进行中」子集枚举未验证（R1）：只用降级式判定 + 记 item_status_unverified。
-export const ACTIVE_ITEM_STATUSES = ['in_progress', 'waiting', 'doing', 'active', 'blocked']
+export const CLOSED_ITEM_STATUSES = ['done', 'cancelled', 'canceled', 'closed']
+// S1 的真实枚举（2026-12-23 生产只读实测 + 复审）：开放 item 的 status 只有 planned / needs_you。
+// 因此判定改为「不是 benign 就算等待中」：needs_you（等主人拍板）当然算；未来新增的状态也默认算，
+// 方向保守（宁可跳过）。planned + wait == null 才是唯一的“空闲”形状。
+export const BENIGN_ITEM_STATUSES = ['planned', 'done', 'cancelled', 'canceled', 'closed']
 export const ACTIVE_AGENT_STATES = ['working', 'waiting']
 export const MAX_SESSION_JSONL_BYTES = 64 * 1024 * 1024
 export const LOG_FIELD_MAX = 200
@@ -127,7 +129,8 @@ export function sanitizeFields(fields) {
 
 // 通知正文净化：PowerShell 参数里不能出现双引号/反斜杠/控制字符（与 wechat-ask.ps1 同口径）
 export function sanitizeArg(text) {
-  return String(text ?? '').replace(/["\\\x00-\x1F\x7F]+/g, ' ').trim()
+  // 双引号/反斜杠/控制字符 → 空格（PowerShell argv 安全）；再夹一个长度上限兜底
+  return String(text ?? '').replace(/["\\\x00-\x1F\x7F]+/g, ' ').trim().slice(0, 2000)
 }
 
 // ---------------------------------------------------------------- 配置
@@ -136,12 +139,13 @@ export function sanitizeArg(text) {
 // 新增 `memory.{enabled,timeoutSec}`（memoryFlush 可配开关/超时）、`compact.pollIntervalMs`
 // （轮询间隔可测，默认 2s = 契约）、`compact.extensionPath`（可选：扩展文件路径，用于提前判缺）
 // 与 `rotate.{statusPollMs,chatsPollTimeoutMs,startCommand,supervisorPausePath,watchdogPausePath,mailboxEnvFile}`
-// （§4 剧本需要的路径/节奏，默认按 hubDir 派生）。
+// （§4 剧本需要的路径/节奏，默认按 hubDir 派生）与 `compact.extensionPath`
+// （默认 `~/.pi/agent/extensions/session-compact.ts`，部署必须确认该文件已安装）。
+// 运行环境：Node ≥ 22.13（用到 node:sqlite 的 DatabaseSync）。
 export const CONFIG_DEFAULTS = Object.freeze({
   enabled: true,
   thresholdTokens: 100000,
   intervalHours: 8,
-  keepRecentTokens: 20000,
   orcaBin: 'orca',
   orcaDbPath: '',
   botName: '',
@@ -170,7 +174,6 @@ export const CONFIG_DEFAULTS = Object.freeze({
     maxCompactFailures: 1,
     backupFormat: 'hub.json.bak-yyyyMMdd-HHmmss',
     newChatTitle: '微信中台 / {label}（{stamp}）',
-    cleanTitleFormat: '{label}（{stamp}）',
     hubStartWaitMs: 45000,
     statusPollMs: 2000,
     chatsPollTimeoutMs: 15000,
@@ -196,7 +199,7 @@ const OBJECT_KEYS = {
   limits: new Set(Object.keys(CONFIG_DEFAULTS.limits)),
   chats: new Set(CHAT_KEYS),
   rotate: new Set([
-    'enabled', 'maxCompactFailures', 'backupFormat', 'newChatTitle', 'cleanTitleFormat',
+    'enabled', 'maxCompactFailures', 'backupFormat', 'newChatTitle',
     'hubStartWaitMs', 'statusPollMs', 'chatsPollTimeoutMs', 'startCommand',
     'supervisorPausePath', 'watchdogPausePath', 'mailboxEnvFile',
   ]),
@@ -226,8 +229,6 @@ export function normalizeConfig(raw, opts = {}) {
   if (src.thresholdTokens !== undefined && cfg.thresholdTokens !== src.thresholdTokens) bad('thresholdTokens')
   cfg.intervalHours = positiveNumber(src.intervalHours, CONFIG_DEFAULTS.intervalHours)
   if (src.intervalHours !== undefined && cfg.intervalHours !== src.intervalHours) bad('intervalHours')
-  cfg.keepRecentTokens = positiveInt(src.keepRecentTokens, CONFIG_DEFAULTS.keepRecentTokens)
-  if (src.keepRecentTokens !== undefined && cfg.keepRecentTokens !== src.keepRecentTokens) bad('keepRecentTokens')
 
   cfg.orcaBin = typeof src.orcaBin === 'string' && src.orcaBin.trim() ? src.orcaBin.trim() : CONFIG_DEFAULTS.orcaBin
   cfg.botName = typeof src.botName === 'string' && src.botName.trim() ? src.botName.trim() : ''
@@ -247,6 +248,7 @@ export function normalizeConfig(raw, opts = {}) {
   cfg.memoryFile = typeof src.memoryFile === 'string' ? src.memoryFile.trim() : ''
 
   const compact = src.compact && typeof src.compact === 'object' && !Array.isArray(src.compact) ? src.compact : {}
+  const strOr = (v, dflt) => (typeof v === 'string' && v.trim() ? v.trim() : dflt)
   cfg.compact = {
     marker: typeof compact.marker === 'string' && compact.marker.trim() ? compact.marker.trim() : CONFIG_DEFAULTS.compact.marker,
     stateFile: resolvePath(compact.stateFile, path.join(cfg.hubDir, 'session-compact-state.json')),
@@ -257,7 +259,8 @@ export function normalizeConfig(raw, opts = {}) {
       return Number.isFinite(n) && n > 0 && n < 1 ? n : CONFIG_DEFAULTS.compact.verifyRatio
     })(),
     pollIntervalMs: positiveInt(compact.pollIntervalMs, CONFIG_DEFAULTS.compact.pollIntervalMs),
-    extensionPath: typeof compact.extensionPath === 'string' ? compact.extensionPath.trim() : '',
+    // 默认检查 WP-B 扩展的标准安装位置；部署必须确认该文件存在（见 docs §2）
+    extensionPath: strOr(compact.extensionPath, path.join(os.homedir(), '.pi', 'agent', 'extensions', 'session-compact.ts')),
   }
   if (compact.keepRecentTokens !== undefined && cfg.compact.keepRecentTokens !== compact.keepRecentTokens) bad('compact.keepRecentTokens')
   if (compact.timeoutSec !== undefined && cfg.compact.timeoutSec !== compact.timeoutSec) bad('compact.timeoutSec')
@@ -291,13 +294,11 @@ export function normalizeConfig(raw, opts = {}) {
 
   // 分支② 换新会话（默认 close）。路径一律按 hubDir 派生，配置里不强制写死任何本机路径。
   const rotate = src.rotate && typeof src.rotate === 'object' && !Array.isArray(src.rotate) ? src.rotate : {}
-  const strOr = (v, dflt) => (typeof v === 'string' && v.trim() ? v.trim() : dflt)
   cfg.rotate = {
     enabled: boolOr(rotate.enabled, CONFIG_DEFAULTS.rotate.enabled),
     maxCompactFailures: positiveInt(rotate.maxCompactFailures, CONFIG_DEFAULTS.rotate.maxCompactFailures),
     backupFormat: strOr(rotate.backupFormat, CONFIG_DEFAULTS.rotate.backupFormat),
     newChatTitle: strOr(rotate.newChatTitle, CONFIG_DEFAULTS.rotate.newChatTitle),
-    cleanTitleFormat: strOr(rotate.cleanTitleFormat, CONFIG_DEFAULTS.rotate.cleanTitleFormat),
     hubStartWaitMs: positiveInt(rotate.hubStartWaitMs, CONFIG_DEFAULTS.rotate.hubStartWaitMs),
     statusPollMs: positiveInt(rotate.statusPollMs, CONFIG_DEFAULTS.rotate.statusPollMs),
     chatsPollTimeoutMs: positiveInt(rotate.chatsPollTimeoutMs, CONFIG_DEFAULTS.rotate.chatsPollTimeoutMs),
@@ -455,8 +456,8 @@ export function buildMarkerText(cfg, { runId, requestedAt }) {
   return `${cfg.compact.marker} ${JSON.stringify(payload)}`
 }
 
-// S1：`orca bot item list` 的 status 枚举未验证（R1）→ 降级为
-// 「wait != null 且 status ∉ {done,cancelled,closed}」或命中的已知活跃枚举。
+// S1：`orca bot item list` 里任何“未完成、且不是 planned”的 item 都算进行中/等待中。
+// needs_you = 等主人拍板 → 必须跳过（票面“等待中的结果”）；wait != null 也算。
 export function itemsBusy(items) {
   if (!Array.isArray(items)) return false
   for (const it of items) {
@@ -464,7 +465,8 @@ export function itemsBusy(items) {
     if (it.closed === true) continue
     const status = String(it.status || '').toLowerCase()
     const waiting = it.wait !== null && it.wait !== undefined && !CLOSED_ITEM_STATUSES.includes(status)
-    if (waiting || ACTIVE_ITEM_STATUSES.includes(status)) return true
+    const notIdle = status !== '' && !BENIGN_ITEM_STATUSES.includes(status)
+    if (waiting || notIdle) return true
   }
   return false
 }
@@ -509,7 +511,8 @@ export function hubJustRestarted(hubState, now, minUptimeMs) {
   const uptime = now.getTime() - started.getTime()
   const limit = Number(minUptimeMs)
   if (!Number.isFinite(limit) || limit <= 0) return false
-  return uptime >= 0 && uptime < limit
+  // 时钟回拨 / startedAt 在未来（uptime < 0）也按「刚重启」处理：保守方向，别在可疑时刻动手。
+  return uptime < limit
 }
 
 // 六条 + 暂停（S7）→ 整轮跳过。任一数据源不可读也跳过（fail-safe，绝不猜）。
@@ -548,7 +551,7 @@ export function buildSuccessText({ label, tokensBefore, tokensAfter, thresholdTo
   return [
     '【会话上下文巡检】已按「只压缩」方式处理完一轮。',
     `会话：${label}`,
-    `阈值：${thresholdTokens} token（保留最近约 ${keepRecentTokens} token）`,
+    `阈值：${thresholdTokens} token；压缩后保留量以 pi settings 的 compaction.keepRecentTokens 为准（本机默认 ${keepRecentTokens}）`,
     `压缩前：${tokensBefore} token → 压缩后：${after} token`,
     '方式：pi compaction（同一会话内压缩，没有新开窗口、没有改任何配置、没有重启中台）',
     '旧对话记录仍在 MEMORY.md 与原会话里，可随时查。',
@@ -659,6 +662,7 @@ export function normalizeState(raw) {
       if (!one || typeof one !== 'object') continue
       st.chats[key] = {
         lastActionAt: typeof one.lastActionAt === 'string' ? one.lastActionAt : '',
+        lastAttemptAt: typeof one.lastAttemptAt === 'string' ? one.lastAttemptAt : '',
         lastMode: typeof one.lastMode === 'string' ? one.lastMode : '',
         lastOutcome: typeof one.lastOutcome === 'string' ? one.lastOutcome : '',
         tokensBefore: nonNegativeInt(one.tokensBefore, 0),
@@ -686,6 +690,7 @@ export function serializeState(state) {
     if (!one) continue
     out.chats[key] = {
       lastActionAt: safeStr(one.lastActionAt, 40),
+      lastAttemptAt: safeStr(one.lastAttemptAt, 40),
       lastMode: safeStr(one.lastMode, 20),
       lastOutcome: safeStr(one.lastOutcome, 40),
       tokensBefore: nonNegativeInt(one.tokensBefore, 0),
@@ -703,6 +708,21 @@ export function lockIsBusy(existing, pidAlive) {
   const pid = Number(existing.pid)
   if (!Number.isFinite(pid) || pid <= 0) return false
   try { return pidAlive(pid) === true } catch { return false }
+}
+
+// 限频告警：同一 key 在 windowMs 内只发一次。窗口时间戳写在 <statePath>.<key>.alert 文件里
+// （用文件内容而不是 mtime，跟注入的时钟一致、也可测）。
+// 哨兵文件写不了（目录不可写）时仍然发 —— 宁可多一条也不静默。
+export async function alertThrottled({ cfg, io, log, key, text, urgency, kind = 'patrol_health', windowMs = 3600_000 }) {
+  const flag = `${cfg.statePath}.${safeStr(key, 24)}.alert`
+  const nowMs = io.now().getTime()
+  const lastMs = Date.parse(String(io.readFileText(flag) || '').trim())
+  if (Number.isFinite(lastMs) && nowMs - lastMs >= 0 && nowMs - lastMs < windowMs) {
+    log('alert_throttled', { key, windowMs })
+    return { ok: true, throttled: true }
+  }
+  io.writeFileAtomic(flag, `${iso(io.now())}\n`)
+  return notifyOwner({ cfg, io, log, text, urgency, kind })
 }
 
 export function rotateLogIfNeeded({ cfg, io, maxBytes = LOG_ROTATE_BYTES }) {
@@ -950,19 +970,40 @@ export async function runRound(ctx) {
   // ---- 状态（损坏 = 保守：本轮先跳过，等人看）
   const stateRaw = io.readJson(cfg.statePath)
   if (stateRaw === 'PARSE_ERROR') {
+    // state 损坏 ⇒ S6/熔断/连续失败全部失效，必须让人知道（每日限一次），别静默停摆
     log('state_error', { reason: 'unreadable' })
     result.outcome = 'skipped'
     result.reasons.push('state_corrupt')
+    if (!readOnly) {
+      await alertThrottled({
+        cfg, io, log, key: 'state-corrupt', windowMs: 24 * 3600 * 1000,
+        text: `【会话上下文巡检】状态文件损坏，本轮及之后都只会跳过。\n文件：${path.basename(cfg.statePath)}\n处置：删除该文件后巡检会重新开始（审计日志保留）。`,
+        urgency: cfg.notify.alertUrgency,
+      })
+    }
     return result
   }
   const state = normalizeState(stateRaw)
 
-  const finishRound = (outcome) => {
+  const finishRound = async (outcome) => {
     result.outcome = outcome
     if (!readOnly) {
       state.lastCheckAt = iso(io.now())
       state.circuitOpen = cfg.limits.maxConsecutiveFails > 0 && io.exists(cfg.circuitPath)
-      io.writeFileAtomic(cfg.statePath, JSON.stringify(serializeState(state), null, 2) + '\n')
+      const written = io.writeFileAtomic(cfg.statePath, JSON.stringify(serializeState(state), null, 2) + '\n')
+      if (!written) {
+        // 写不进去 ⇒ lastCheckAt/S6/熔断都不会落盘，supervisor 每 180s 拉起就会重复压缩。
+        // 必须让人知道，并以非 0 退出让 supervisor 日志能看到。
+        log('state_write_failed', { outcome })
+        result.outcome = 'state_write_failed'
+        result.reasons.push('state_write_failed')
+        result.stateWriteFailed = true
+        await alertThrottled({
+          cfg, io, log, key: 'state-write', windowMs: 3600_000,
+          text: `【会话上下文巡检】状态文件写入失败，本轮的防重/熔断记录没有落盘。\n文件：${path.basename(cfg.statePath)}\n处置：检查部署目录权限/磁盘；在修好前请暂停巡检（建 session-patrol.pause）。`,
+          urgency: cfg.notify.alertUrgency,
+        })
+      }
     }
     return result
   }
@@ -984,7 +1025,7 @@ export async function runRound(ctx) {
   if (earlyReasons.length && mode !== 'dry_run') {
     result.reasons = earlyReasons
     log('round_skipped', { reasons: earlyReasons.join(','), mode })
-    return finishRound(mode === 'check_only' ? 'skip' : 'skipped')
+    return await finishRound(mode === 'check_only' ? 'skip' : 'skipped')
   }
 
   // ---- 数据源（全部只读）
@@ -1089,11 +1130,11 @@ export async function runRound(ctx) {
     return result
   }
 
-  if (!cfg.enabled) return finishRound('disabled')
+  if (!cfg.enabled) return await finishRound('disabled')
   if (globalSkips.skip) {
     result.reasons = globalSkips.reasons.slice()
     log('round_skipped', { reasons: globalSkips.reasons.join(','), mode })
-    return finishRound('skipped')
+    return await finishRound('skipped')
   }
 
   // ---- S6：每会话当天只动一次（per-chat）
@@ -1116,7 +1157,7 @@ export async function runRound(ctx) {
   }
   if (!candidates.length) {
     log('round_noop', { mode, threshold })
-    return finishRound('noop')
+    return await finishRound('noop')
   }
 
   // ---- 单实例锁
@@ -1148,7 +1189,7 @@ export async function runRound(ctx) {
     }
     const rotated = result.actions.some((a) => a.ok && a.mode === 'rotate')
     const outcome = failed ? 'compact_failed' : (rotated ? 'rotate_ok' : (anySuccess ? 'compact_ok' : 'noop'))
-    return finishRound(outcome)
+    return await finishRound(outcome)
   } finally {
     releaseLock({ cfg, io })
   }
@@ -1249,7 +1290,7 @@ async function rollbackRotate({ cfg, io, log, chat, ref }) {
 async function rotateOne({ cfg, io, chat, state, result, log, threshold }) {
   const entry = state.chats[chat.key] || (state.chats[chat.key] = {})
   entry.lastMode = 'rotate'
-  entry.lastActionAt = iso(io.now())
+  entry.lastAttemptAt = iso(io.now()) // F2：只有成功后写 lastActionAt
   const tokensBefore = chat.tokens
   const needsHub = chat.key !== 'home' // Home 只建会话，不动中台
   const ref = { backupPath: '', hubStopped: false, hubStarted: false }
@@ -1337,8 +1378,14 @@ async function rotateOne({ cfg, io, chat, state, result, log, threshold }) {
 
   // ⑤ 暂停两层守护 → 停中台 → 直接拉起 → 验收 live → 恢复守护（仅收/发信箱）
   if (needsHub) {
-    io.writeFileAtomic(cfg.rotate.supervisorPausePath, `session-patrol rotate ${iso(io.now())}\n`)
-    io.writeFileAtomic(cfg.rotate.watchdogPausePath, `session-patrol rotate ${iso(io.now())}\n`)
+    // 两层 pause 必须都真写进去：写不进去就停在这里（此时中台还在跑，什么都没破坏）
+    const pausedSupervisor = io.writeFileAtomic(cfg.rotate.supervisorPausePath, `session-patrol rotate ${iso(io.now())}\n`)
+    const pausedWatchdog = io.writeFileAtomic(cfg.rotate.watchdogPausePath, `session-patrol rotate ${iso(io.now())}\n`)
+    if (!pausedSupervisor || !pausedWatchdog) {
+      io.removeFile(cfg.rotate.watchdogPausePath)
+      io.removeFile(cfg.rotate.supervisorPausePath)
+      return fail('pause', 'pause_write_failed', { supervisor: pausedSupervisor, watchdog: pausedWatchdog })
+    }
     const prevState = io.readJson(cfg.hubStatePath)
     const oldPid = Number(prevState && prevState.pid) || 0
     const handle = prevState && typeof prevState.handle === 'string' ? prevState.handle : ''
@@ -1372,6 +1419,7 @@ async function rotateOne({ cfg, io, chat, state, result, log, threshold }) {
   const st = io.readJson(cfg.hubStatePath)
   const hubPid = st && typeof st === 'object' && st !== 'PARSE_ERROR' ? Number(st.pid) || 0 : 0
   entry.lastOutcome = 'rotated'
+  entry.lastActionAt = iso(io.now())
   entry.tokensAfter = 0
   entry.pending = false
   state.consecutiveFails = 0
@@ -1392,7 +1440,9 @@ async function compactOne({ cfg, io, chat, state, result, log, threshold, runId 
   const requestedAt = iso(io.now())
   const tokensBefore = chat.tokens
   const entry = state.chats[chat.key] || (state.chats[chat.key] = {})
-  entry.lastActionAt = requestedAt
+  // F2：lastAttemptAt 记「试过」，lastActionAt 只在真正动作成功（或已动作过）时才写 ——
+  // 否则 memory 瞬时失败一次，当天 --once 重试会被 S6 的 same_day_processed 挡掉。
+  entry.lastAttemptAt = requestedAt
   entry.lastMode = 'compact'
   entry.tokensBefore = tokensBefore || 0
   entry.pending = false
@@ -1434,7 +1484,7 @@ async function compactOne({ cfg, io, chat, state, result, log, threshold, runId 
 
   // 扩展未装载时不必往会话里发标记（那会进模型烧 token）：直接按配置决定退路
   if (cfg.compact.extensionPath && !io.exists(cfg.compact.extensionPath)) {
-    log('compact_extension_missing', { chat: chat.key, chatHash: chat.chatHash, path: safeStr(cfg.compact.extensionPath, 120) })
+    log('compact_extension_missing', { chat: chat.key, chatHash: chat.chatHash, file: path.basename(cfg.compact.extensionPath), dirHash: hash8(path.dirname(cfg.compact.extensionPath)) })
     return failThen('extension', 'extension_missing')
   }
 
@@ -1499,32 +1549,42 @@ async function compactOne({ cfg, io, chat, state, result, log, threshold, runId 
     return failThen('compact', safeStr(matched.error, 120) || 'compact_failed')
   }
 
-  // ---- ④ success：按 WP-B 修订后的判据复核（usageVerified===true 或 jsonl 新增 compaction 条目）
-  // 注意：压缩刚结束 pi 的 getContextUsage() 返回 null，扩展这时只能写 usageVerified=false。
-  // 这种「成功但未验证」既不算失败、也不进分支②。
+  // ---- ④ success：状态文件 + jsonl 双证复核（安全审计 F25）
+  // 只凭状态文件的 usageVerified=true 不认（能写状态文件者可以伪造，patrol 自己的复量必须参与）；
+  // 必须同时看到本次 requestedAt 之后新增的 type:"compaction" 条目。
+  // 压缩刚结束时 pi 的 getContextUsage() 返回 null，扩展这时写 usageVerified=false ——
+  // 那种「成功但未验证」不算失败、不进分支②，记 pendingVerify 等下一轮回填。
   const extBefore = Number(matched.tokensBefore) || tokensBefore || 0
   const extAfter = Number(matched.tokensAfter) || 0
-  let verified = matched.usageVerified === true
-  let observed = null
-  let snapshot = null
-  if (!verified) {
-    snapshot = await Promise.resolve(io.resolveUsage(cfg, realId))
-    observed = snapshot && snapshot.ok
-      ? compactionObservedAfter({ lastCompaction: snapshot.lastCompaction, requestedAt, linesBefore: chat.lines })
-      : null
+  const verified = matched.usageVerified === true
+  const snapshot = await Promise.resolve(io.resolveUsage(cfg, realId))
+  const observed = snapshot && snapshot.ok
+    ? compactionObservedAfter({ lastCompaction: snapshot.lastCompaction, requestedAt, linesBefore: chat.lines })
+    : null
+  const ownAfter = snapshot && snapshot.ok ? snapshot.tokens : null
+  const ownDropped = ownAfter == null
+    ? null
+    : verifyUsageDrop({ tokensBefore: extBefore, tokensAfter: ownAfter, thresholdTokens: threshold, verifyRatio: cfg.compact.verifyRatio })
+  if (verified && ownDropped === false) {
+    log('verify_mismatch', { chat: chat.key, chatHash: chat.chatHash, extAfter, ownAfter, note: 'downgrade_to_unconfirmed' })
   }
-  if (!verified && observed !== true) {
-    // 状态说 success，但既没有 usageVerified、也看不到本次之后的 compaction 条目 → 不能当成功
-    const reason = observed === null ? 'compaction_unverifiable' : 'compaction_not_observed'
+  const confirmed = observed === true && (verified ? ownDropped !== false : true)
+  if (!confirmed) {
+    const reason = observed === null
+      ? 'compaction_unverifiable'
+      : observed !== true ? 'compaction_not_observed' : 'usage_verified_but_no_drop'
     log('compact_unconfirmed', {
       chat: chat.key, chatHash: chat.chatHash, runId, reason,
-      usageVerified: false, tokensBefore: extBefore, estimatedAfter: extAfter,
+      usageVerified: verified, tokensBefore: extBefore, estimatedAfter: extAfter,
+      ownAfter: ownAfter == null ? '' : ownAfter,
       sessionReason: snapshot && !snapshot.ok ? safeStr(snapshot.reason, 40) : '',
     })
     entry.lastOutcome = 'success_unconfirmed'
     entry.usageVerified = false
     entry.pendingVerify = false
     entry.tokensAfter = 0
+    // 已动作过（可能真的压缩了）：当天不再重试，避免同一会话一天压两次。
+    entry.lastActionAt = requestedAt
     // 只告警 + 停手，不进分支②（契约修订 3）
     await notifyOwner({
       cfg, io, log,
@@ -1536,17 +1596,8 @@ async function compactOne({ cfg, io, chat, state, result, log, threshold, runId 
     return { ok: false, stage: 'verify', reason }
   }
 
-  // 已验证（usageVerified 或 compaction 条目可见）：再用 jsonl 口径量一次做审计比对
-  let ownAfter = null
-  if (verified) {
-    const remeasure = snapshot || await Promise.resolve(io.resolveUsage(cfg, realId))
-    ownAfter = remeasure && remeasure.ok ? remeasure.tokens : null
-    if (ownAfter != null && !verifyUsageDrop({ tokensBefore: extBefore, tokensAfter: ownAfter, thresholdTokens: threshold, verifyRatio: cfg.compact.verifyRatio })) {
-      log('verify_mismatch', { chat: chat.key, chatHash: chat.chatHash, extAfter, ownAfter, note: 'advisory_only' })
-    }
-  }
-
   entry.lastOutcome = 'success'
+  entry.lastActionAt = requestedAt
   entry.usageVerified = verified
   entry.pendingVerify = !verified
   entry.tokensAfter = verified && ownAfter != null ? ownAfter : extAfter
@@ -1623,10 +1674,21 @@ async function flushMemory({ cfg, io, chat, log, runId }) {
 
 // 通知主人：只走 wechat-ask.ps1（禁直调 wechat-send.ps1 / 禁写 outbox）。
 // 通知失败只记日志，不改变已完成的动作。
+// 每类通知的 -Why（F7：换新会话/失败/巡检自检 的文案不能都说「只压缩」）
+export const NOTIFY_WHY = {
+  success: 'Issue #4：会话上下文已压缩（只压缩不开新窗口）',
+  failure: 'Issue #4：会话上下文压缩失败，已停手',
+  verify_unconfirmed: 'Issue #4：压缩结果无法确认，需人工检查',
+  rotate_success: 'Issue #4：压缩失败后退回换新会话',
+  rotate_failure: 'Issue #4：换新会话失败，已回滚',
+  patrol_health: 'Issue #4：巡检自检异常（状态文件/数据源）',
+}
+
 async function notifyOwner({ cfg, io, log, text, urgency, kind }) {
   if (!cfg.notify.enabled) { log('notify_skipped', { kind, reason: 'disabled' }); return { ok: true, skipped: true } }
   if (!io.exists(cfg.wechatAskPath)) { log('notify_skipped', { kind, reason: 'script_missing' }); return { ok: false, reason: 'script_missing' } }
-  const r = await io.notify(cfg, text, 'Issue #4：会话上下文超阈值压缩（只压缩不开新窗口）', urgency)
+  const why = NOTIFY_WHY[kind] || NOTIFY_WHY.patrol_health
+  const r = await io.notify(cfg, text, why, urgency)
   log(r.ok ? 'notify_sent' : 'notify_failed', {
     kind, urgency,
     code: r.code == null ? '' : r.code,
@@ -1683,7 +1745,7 @@ export function helpText() {
 export function exitCodeFor(mode, outcome) {
   if (mode === 'check_only') return outcome === 'ok' ? 0 : 1
   if (mode === 'dry_run') return 0
-  if (outcome === 'compact_failed') return 1
+  if (outcome === 'compact_failed' || outcome === 'state_write_failed') return 1
   return 0
 }
 

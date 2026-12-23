@@ -45,11 +45,7 @@
     "retainDays": 7,
     "retainMaxBytes": 536870912,
     "minSendIntervalMs": 60000,
-    "quotaPerHour": 6,
-    "allowDirs": [],
-    "maxBytes": 10485760,
-    "allowedExt": [".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"],
-    "maxItemsPerMessage": 1
+    "quotaPerHour": 6
   },
   "inbound": {
     "enabled": true,

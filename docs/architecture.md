@@ -85,7 +85,7 @@ watchdog.mjs （每 30s 一轮，独立于 Orca）
 ## 4. 入站链路
 
 1. `getUpdates` 长轮询（`pollTimeoutMs`，默认 35s）以 `inbound-state.json.getUpdatesBuf` 为不透明游标。
-2. 每批消息做固定 9 项校验：`message id → 非 bot 回显 → message_state ∈ {0,2} → 非群 → from_user_id === 账号 userId → to_user_id（默认仅观测）→ 有文本 → 长度 ≤ maxInboundChars → 幂等`。
+2. 每批消息做固定 9 项校验：`message id → 非 bot 回显 → message_state ∈ {0,2} → 非群 → from_user_id === 账号 userId → to_user_id（默认仅观测）→ 有文本或图片 → 长度 ≤ maxInboundChars（仅文本）→ 幂等`。
 3. 启动/停机后的第一轮若命中 baseline 判据（state 缺失/损坏、mode 非 live、停机超过 `maxGapMs`、`forceBaseline`），进入 **baseline**：只把历史消息写进 `inbox-archive.jsonl`（预览截断，不执行），达到 `maxBaselineRounds`/`maxBaselineMessages` 任一上限则进入 `blocked` 人工闸（P0 告警，不自动解除）。
 4. baseline 干净清空后转 `live`；积压条数 >0 且 `dispatchMode:"live"` 且 `notifyArchivedOnBaseline:true` 时，经 outbox 发一条 P1 提示（仅条数与时间范围）。
 5. `live` 阶段：消息先写 `inbox.jsonl`（`received`）；**命中指令前缀**的走本地指令路由（§7，不 spawn、0 token），其余再串行分发（同一时间一个分发）： 
@@ -125,17 +125,23 @@ watchdog.mjs （每 30s 一轮，独立于 Orca）
 - **指令命中绝不 spawn、绝不投会话**（0 token）：`received → executing → executed|executed_failed`，崩溃恢复落 `executed_unknown` 且不重跑。
 - **命令表在代码里固定**（`{发,状态,发图,提醒}`）：`commands.json` 只能开关/改名/调参，不能注入新命令。
 - **媒体出站 hub 侧不重试**，失败一律 `given_up(media_*)`；媒体路径不进状态行/日志/inbox（只 basename + bytes + kind）。
-- **A2（pi 扩展）不是认证边界**：`event.source` 恒为 `rpc`，无法区分人/agent；硬认证只在 A1。
+- **A2（pi 扩展）不是认证边界**（`event.source` 恒为 `rpc`）；硬认证只在 A1。详见 `docs/security.md` §5.1。
 
 ## 7. A1：指令路由（本机执行，0 token）
 
 入站消息在 `handleLiveBatch` 里过完身份校验后，先做一次**纯字符串前缀解析**（`commands.mjs` 的 `parseCommand`）：
 
 ```
-原文 ─┬─ 首字符不是 "/" / 也不是配置的 "@触发词 " → 原分发路径（received → dispatching → dispatched）
+原文 ─┬─ 首字符不是 "/" / 也不是配置的 "@触发词 "（或是带图片附件的 caption） → 原分发路径
+      │                                              （received → dispatching → dispatched）
       └─ 命中触发前缀 → 命中/疑似指令：
             received(带 command/commandId) → executing → executed | executed_failed
+            （未启用 / 未知命令 / 解析失败同样进 executing → executed_failed + 回用法）
 ```
+
+> **兼容性**：只要 `commands.json` 存在且可解析，`/` 开头的**纯文本**就不再进 bot（未启用/未知命令也拦下并回用法，
+> id 被消耗）；想恢复旧行为就把 `commands.json` 改名/删掉。带图片的 caption 例外，一律走原分发路径。
+> 详见 `docs/configuration.md` §1.4「兼容性」。
 
 - **不进 `dispatchToBot`**：不 spawn `orca orchestration send`、不投会话、不调模型 = **0 token**；也没有 20 秒兜底回执（`scheduleAck` 只在分发成功分支被调）。
 - 命中后由 `wechat-hub.mjs` 的 `COMMAND_HANDLERS` 本地执行，四种：
@@ -169,34 +175,14 @@ watchdog.mjs （每 30s 一轮，独立于 Orca）
 - **正文一律走 `-BodyFile`**：正文**不进 argv**（PowerShell 会把 `-Origin`、`--help` 这类正文当开关）。临时文件用后即删，成功/失败/超时都删。
 - **fail-open**：任一门槛不过、脚本失败/超时、`ctx.ui.notify` 抛错都 `continue`。
 - **日志只写 stderr**，只含长度与 `sha8` 短哈希，不落正文；另有一个 `cfgSrc: "file" | "env"` 字段，只说这次配置是不是从配置文件补的（不含路径）。
-- A2 只做 `/发`（MVP）；`/发图`、`/提醒`、贴图属二期。A2 不构成认证边界（见 `docs/security.md` §5.1）。
+- A2 只做 `/发`（MVP）；`/发图`、`/提醒`、贴图属二期。**A2 不构成认证边界**（唯一详述：`docs/security.md` §5.1）。
 - 安装/灰度/一键回滚：`examples/pi-extension/README.md`；环境变量：`docs/configuration.md` §7。
 
 ### 8.1 配置来源（env > 配置文件 > 默认值）
 
-扩展的配置有两个来源、**同一套键**：进程环境变量（`WECHAT_HUB_EXT_*`，优先级最高）与配置文件
-（`wechat-commands.json`，只补环境变量没给的键）。生效顺序：
+扩展的配置有两个来源、同一套键，优先级：**进程环境变量（非空） > 配置文件同名键 > 内置默认值**。
+配置文件是 `wechat-commands.json`，**每个 `input` 事件现读、无缓存**——写/改文件下一条消息即生效、删文件即停用，
+所以**不用重启 Orca** 也能灰度（Orca 在跑时新设的 User 级 env 进不了已在运行的 pi 子进程）。
 
-```
-进程环境变量（非空）  >  配置文件同名键  >  内置默认值
-```
-
-配置文件查找顺序（第一个「读到」的为准；**每个 `input` 事件都重新找、重新读**）：
-
-1. `WECHAT_HUB_EXT_CONFIG` 指定的路径——**设了就以它为准**：存在则用；设了但文件不存在 → 空配置 + 一条 stderr 告警，**不再**往下找；
-2. `<扩展文件所在目录>/wechat-commands.json`（灰度写这里）；
-3. `<pi agent dir>/wechat-commands.json`，其中 `<pi agent dir>` = `PI_CODING_AGENT_DIR`（未设则 `~/.pi/agent`）。
-
-**为什么需要配置文件**：Orca 已经在跑的时候，新设的 User 级环境变量**进不了已在运行的 pi 子进程**——要重启 Orca 才生效，
-而灰度常常不能重启。配置文件是每次 `input` 现读、**无缓存**，所以：写/改文件 → 下一条消息立刻生效；删文件 → 立刻停用
-（回到「未配置 → 扩展不生效 → 全部 `continue`」）。
-
-**读取规则**（全部 fail-open，绝不抛、绝不吞消息）：
-
-- 文件不存在 = 空配置（不告警，正常状态）；
-- JSON 语法错 = 一行告警 + 按空配置处理；
-- 未知键 / 类型不对 / 数字键给了非数字 = 每个一行告警并忽略该键，不影响其它键；
-- 键名 `camelCase` 或 `WECHAT_HUB_EXT_*` 都认，同一键两种写法都写了 → `camelCase` 优先；
-- `botDirs` 是**一个字符串**（多个目录用 `;` 分隔），不是 JSON 数组。
-
-文件 schema、示例与灰度/回滚步骤见 `docs/configuration.md` §7 与 `examples/pi-extension/README.md`。
+查找顺序、schema（camelCase / ENV 名两种写法）、读取规则（不存在 / JSON 错 / 未知键 / `botDirs` 用 `;` 分隔）
+**唯一详述在 `docs/configuration.md` §7 与 §7.1**；灰度和回滚步骤在 `examples/pi-extension/README.md`。

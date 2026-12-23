@@ -20,9 +20,6 @@ export const COMMAND_TABLE = Object.freeze({
 
 export const COMMAND_NAMES = Object.freeze(Object.keys(COMMAND_TABLE));
 
-// 注入头：微信原文不会有，但命令行可能被别的层拼过（A2 侧同一族规则）。命中即「不是指令」。
-export const INJECTED_PREFIX_RE = /^(?:────\s*From:|\[Orca:|\[Your MEMORY)/;
-
 const VALID_LEVELS = new Set(['P0', 'P1', 'P2']);
 const DEFAULT_MAX_CHARS = 20000;
 
@@ -75,10 +72,16 @@ function normTrigger(raw) {
   return `${word} `;             // 统一成「触发词 + 一个空白」
 }
 
+// 告警 detail：只留短、可读的标识（不进原文/不进长串）
+function safeDetail(v) {
+  return String(v === undefined ? '' : v).replace(/[\x00-\x1f\x7f]/g, '').slice(0, 40);
+}
+
 // ---------------------------------------------------------------- 加载
 // loadCommands(file, onWarn) → { ok, reason, version, triggers, commands, media, acl }
 //   ok:false（读不到/解析失败）→ 调用方把「指令全部按未命中处理」（其余功能不受影响）。
 //   onWarn(reason, detail) 用来落 config_error 日志；本函数自己不写任何东西。
+//   告警 reason 只有 4 种（复审定的收敛口径）：unknown_command / unknown_key / invalid_value / read_failed|parse_failed。
 export function loadCommands(file, onWarn) {
   const warn = typeof onWarn === 'function' ? onWarn : () => {};
   const out = defaultCommandsConfig();
@@ -103,20 +106,20 @@ export function loadCommands(file, onWarn) {
   }
 
   if (j.version !== undefined && Number(j.version) !== COMMANDS_VERSION) {
-    warn('version_unsupported', j.version);
+    warn('invalid_value', `version=${safeDetail(j.version)}`);
   }
 
   // triggers：最多 2 项；"/" 固定存在且不可关闭；只有 "@词" 形态可加
   if (j.triggers !== undefined) {
     if (!Array.isArray(j.triggers)) {
-      warn('trigger_ignored', 'not_array');
+      warn('invalid_value', 'triggers');
     } else {
       const list = [TRIGGER_SLASH];
       for (const t of j.triggers.slice(0, 4)) {
         const n = normTrigger(t);
-        if (!n) { warn('trigger_ignored', t); continue; }
+        if (!n) { warn('invalid_value', `triggers:${safeDetail(t)}`); continue; }
         if (n === TRIGGER_SLASH) continue;      // "/" 本来就在
-        if (list.length >= 2) { warn('trigger_ignored', t); continue; }
+        if (list.length >= 2) { warn('invalid_value', `triggers:${safeDetail(t)}`); continue; }
         if (!list.includes(n)) list.push(n);
       }
       out.triggers = list;
@@ -128,14 +131,14 @@ export function loadCommands(file, onWarn) {
     for (const name of Object.keys(j.commands)) {
       if (!COMMAND_TABLE[name]) { warn('unknown_command', name); continue; }
       const src = j.commands[name];
-      if (!src || typeof src !== 'object' || Array.isArray(src)) { warn('invalid_command', name); continue; }
+      if (!src || typeof src !== 'object' || Array.isArray(src)) { warn('invalid_value', name); continue; }
       for (const k of Object.keys(src)) {
         if (!['enabled', 'aliases', 'level', 'maxChars'].includes(k)) warn('unknown_key', `${name}.${k}`);
       }
       const dst = out.commands[name];
       if (src.enabled !== undefined) {
         if (typeof src.enabled === 'boolean') dst.enabled = src.enabled;
-        else warn('invalid_enabled', name);
+        else warn('invalid_value', `${name}.enabled`);
       }
       if (src.aliases !== undefined) {
         if (Array.isArray(src.aliases)) {
@@ -143,16 +146,16 @@ export function loadCommands(file, onWarn) {
             .filter((a) => typeof a === 'string' && a.trim())
             .map((a) => a.trim())
             .slice(0, 8);
-        } else warn('invalid_aliases', name);
+        } else warn('invalid_value', `${name}.aliases`);
       }
       if (src.level !== undefined) {
         if (VALID_LEVELS.has(src.level)) dst.level = src.level;
-        else warn('invalid_level', `${name}:${src.level}`);
+        else warn('invalid_value', `${name}.level=${safeDetail(src.level)}`);
       }
       if (src.maxChars !== undefined) {
         const n = Number(src.maxChars);
         if (Number.isFinite(n) && n > 0) dst.maxChars = Math.min(Math.floor(n), DEFAULT_MAX_CHARS);
-        else warn('invalid_max_chars', name);
+        else warn('invalid_value', `${name}.maxChars`);
       }
     }
   }
@@ -165,22 +168,22 @@ export function loadCommands(file, onWarn) {
     }
     if (Array.isArray(j.media.allowDirs) && j.media.allowDirs.every((d) => typeof d === 'string')) {
       media.allowDirs = j.media.allowDirs.map((d) => d.trim()).filter(Boolean).slice(0, 16);
-    } else if (j.media.allowDirs !== undefined) warn('invalid_allow_dirs', 'media.allowDirs');
+    } else if (j.media.allowDirs !== undefined) warn('invalid_value', 'media.allowDirs');
     if (j.media.maxBytes !== undefined) {
       const n = Number(j.media.maxBytes);
       if (Number.isFinite(n) && n > 0) media.maxBytes = Math.floor(n);
-      else warn('invalid_max_bytes', 'media.maxBytes');
+      else warn('invalid_value', 'media.maxBytes');
     }
     if (Array.isArray(j.media.allowedExt) && j.media.allowedExt.every((e) => typeof e === 'string')) {
       media.allowedExt = j.media.allowedExt
         .map((e) => (e.trim().startsWith('.') ? e.trim().toLowerCase() : `.${e.trim().toLowerCase()}`))
         .filter((e) => e.length > 1)
         .slice(0, 16);
-    } else if (j.media.allowedExt !== undefined) warn('invalid_allowed_ext', 'media.allowedExt');
+    } else if (j.media.allowedExt !== undefined) warn('invalid_value', 'media.allowedExt');
     if (j.media.maxItemsPerMessage !== undefined) {
       const n = Number(j.media.maxItemsPerMessage);
       if (Number.isFinite(n) && n >= 1) media.maxItemsPerMessage = Math.floor(n);
-      else warn('invalid_max_items', 'media.maxItemsPerMessage');
+      else warn('invalid_value', 'media.maxItemsPerMessage');
     }
     out.media = Object.keys(media).length ? media : null;
   }
@@ -192,7 +195,7 @@ export function loadCommands(file, onWarn) {
     }
     if (j.acl.denyWhenBusy !== undefined) {
       if (typeof j.acl.denyWhenBusy === 'boolean') out.acl.denyWhenBusy = j.acl.denyWhenBusy;
-      else warn('invalid_deny_when_busy', 'acl.denyWhenBusy');
+      else warn('invalid_value', 'acl.denyWhenBusy');
     }
   }
 
@@ -243,7 +246,6 @@ export function parseCommand(input, cfg) {
   const text = String(input ?? '');
   const noPrefix = { ok: false, reason: 'no_prefix' };
   if (!text) return noPrefix;
-  if (INJECTED_PREFIX_RE.test(text)) return { ok: false, reason: 'injected' };
   const trig = matchTrigger(text, conf.triggers);
   if (!trig) return noPrefix;
   let rest = text.slice(trig.length);

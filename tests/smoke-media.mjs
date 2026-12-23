@@ -24,17 +24,28 @@ function newCtx(opts) { const c = mkTmpContext(opts); ctxs.push(c); return c; }
 
 function sendDirOf(ctx) { return path.join(ctx.files.media, 'send'); }
 
-function mediaCfg(ctx, extra) {
+// 复审 C2（单源）：媒体策略 4 键只在 commands.json.media；hub.json.media 只放运行参数。
+function policyCfg(ctx, extra) {
   return {
     allowDirs: [sendDirOf(ctx)],
     maxBytes: 1048576,
     allowedExt: ['.jpg'],
     maxItemsPerMessage: 1,
-    quotaPerHour: 0,
-    minSendIntervalMs: 0,
-    timeoutMs: 7000,
     ...(extra || {}),
   };
+}
+function setupMedia(ctx, opts) {
+  const o = opts || {};
+  ctx.writeCommands({ version: 1, triggers: ['/'], commands: {}, media: policyCfg(ctx, o.policy) });
+  patchConfig(ctx, {
+    media: {
+      ...ctx.cfg.media,
+      quotaPerHour: 0,
+      minSendIntervalMs: 0,
+      timeoutMs: 7000,
+      ...(o.runtime || {}),
+    },
+  });
 }
 
 // Union of every string value in a status row: used to prove no absolute path leaks.
@@ -113,7 +124,7 @@ try {
   {
     const ctx = newCtx({ adapter: { sendMedia: true } });
     const file = ctx.mkMediaFile('pic-one.jpg', 2048);
-    patchConfig(ctx, { media: mediaCfg(ctx) });
+    setupMedia(ctx);
     appendOutboxRow(ctx, { id: 'msg_media_ok_1', body: '', media: [{ path: file, mime: 'image/jpeg', kind: 'image' }] });
     appendOutboxRow(ctx, { id: 'msg_media_ok_2', body: 'short caption', media: [{ path: file }] });
     const run = startHub(ctx);
@@ -160,7 +171,7 @@ try {
   {
     const ctx = newCtx({ adapter: {} }); // only sendMessage/getConfig/getUpdates
     const file = ctx.mkMediaFile('pic-unsup.jpg', 128);
-    patchConfig(ctx, { media: mediaCfg(ctx) });
+    setupMedia(ctx);
     appendOutboxRow(ctx, { id: 'msg_media_unsup', body: '', media: [{ path: file }] });
     appendOutboxRow(ctx, { id: 'msg_text_after_media', body: 'plain text still works' });
     const run = startHub(ctx);
@@ -191,7 +202,7 @@ try {
     fs.writeFileSync(txtFile, 'x');
     const outsideFile = path.join(ctx.files.media, 'pic-outside.jpg');
     fs.writeFileSync(outsideFile, 'x');
-    patchConfig(ctx, { media: mediaCfg(ctx, { maxBytes: 1024 }) });
+    setupMedia(ctx, { policy: { maxBytes: 1024 } });
     appendOutboxRow(ctx, { id: 'msg_media_outside', body: '', media: [{ path: outsideFile }] });
     appendOutboxRow(ctx, { id: 'msg_media_dotdot', body: '', media: [{ path: `${dir}${path.sep}..${path.sep}..${path.sep}secret.jpg` }] });
     appendOutboxRow(ctx, { id: 'msg_media_big', body: '', media: [{ path: bigFile }] });
@@ -232,7 +243,7 @@ try {
     const ctx = newCtx({ adapter: { sendMedia: true }, maxCharsPerMessage: 50 });
     const a = ctx.mkMediaFile('pic-a.jpg', 64);
     const b = ctx.mkMediaFile('pic-b.jpg', 64);
-    patchConfig(ctx, { media: mediaCfg(ctx, { maxItemsPerMessage: 1 }) });
+    setupMedia(ctx, { policy: { maxItemsPerMessage: 1 } });
     appendOutboxRow(ctx, { id: 'msg_media_many', body: '', media: [{ path: a }, { path: b }] });
     appendOutboxRow(ctx, { id: 'msg_media_longtext', body: 'z'.repeat(120), media: [{ path: a }] });
     const run = startHub(ctx);
@@ -256,7 +267,7 @@ try {
   {
     const ctx = newCtx({ adapter: { sendMedia: true } });
     const file = ctx.mkMediaFile('pic-quota.jpg', 64);
-    patchConfig(ctx, { media: mediaCfg(ctx, { quotaPerHour: 1 }) });
+    setupMedia(ctx, { runtime: { quotaPerHour: 1 } });
     appendOutboxRow(ctx, { id: 'msg_media_q1', body: '', media: [{ path: file }] });
     appendOutboxRow(ctx, { id: 'msg_media_q2', body: '', media: [{ path: file }] });
     const run = startHub(ctx);
@@ -276,7 +287,7 @@ try {
   {
     const ctx = newCtx({ adapter: { sendMedia: true } });
     const file = ctx.mkMediaFile('pic-gap.jpg', 64);
-    patchConfig(ctx, { media: mediaCfg(ctx, { minSendIntervalMs: 600000 }) });
+    setupMedia(ctx, { runtime: { minSendIntervalMs: 600000 } });
     appendOutboxRow(ctx, { id: 'msg_media_g1', body: '', media: [{ path: file }] });
     appendOutboxRow(ctx, { id: 'msg_media_g2', body: '', media: [{ path: file }] });
     const run = startHub(ctx);
@@ -294,7 +305,8 @@ try {
   {
     const ctx = newCtx({ adapter: { sendMedia: true } });
     const file = ctx.mkMediaFile('pic-stale.jpg', 64);
-    patchConfig(ctx, { media: mediaCfg(ctx), staleSendingMs: 1000 });
+    setupMedia(ctx);
+    patchConfig(ctx, { staleSendingMs: 1000 });
     appendOutboxRow(ctx, { id: 'msg_media_stale', body: '', media: [{ path: file }] });
     // Simulate a process that died mid-send: the last line is `sending` from long ago.
     fs.appendFileSync(ctx.cfg.outboxPath, JSON.stringify({
@@ -315,7 +327,8 @@ try {
   {
     const ctx = newCtx({ adapter: { sendMedia: true } });
     const file = ctx.mkMediaFile('pic-dry.jpg', 32);
-    patchConfig(ctx, { media: mediaCfg(ctx), dryRun: true });
+    setupMedia(ctx);
+    patchConfig(ctx, { dryRun: true });
     appendOutboxRow(ctx, { id: 'msg_media_dry', body: '', media: [{ path: file }] });
     const run = startHub(ctx, ['--dry-run']);
     const done = await waitFor(() => lastStateFor(ctx, 'msg_media_dry') === 'delivered', 25000);

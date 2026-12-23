@@ -59,7 +59,7 @@
 
 - **落盘位置**：`<media.dir>/inbound/`（默认 `<repo>/tmp/wechat-media/inbound`，`WECHAT_HUB_MEDIA_DIR` 可覆盖）。
 - **目录权限**：必须**只对当前用户可读**。不要指向共享盘、同步盘（OneDrive/坚果云等）或任何其他用户可写的目录；中台不加密文件，也不扫内容。
-- **路径白名单（入站）**：`downloadMedia` 返回的 `path` 的 realpath 必须落在 `realpath(<media.dir>/inbound)` 之下，否则 `media_path_escape`（**越界文件不删**：那不是中台写的文件）。超限/坏扩展名的**自己写的**文件会被删掉。
+- **路径白名单（入站）**：`downloadMedia` 返回的 `path` 的 realpath 必须落在 `realpath(<media.dir>/inbound)` 之下，否则 `media_path_escape`（**越界文件不删**：那不是中台写的文件）。超限/坏扩展名的**自己写的**文件会被删掉。realpath 校验的完整规则见 `docs/protocol.md` §1.5。
 - **脱敏（全链路）**：
   - `inbox.jsonl` / `inbox-archive.jsonl`：媒体只记 `{kind:"image", count:1}`，**连 basename 都不记**；不记原始 `item_list`（里面是线上字段，可能带 aeskey/远端 url）。
   - `hub-log.jsonl`：只记 `mediaName`（basename）/`mediaBytes`/`mediaKind`/`mime`，**绝不记绝对路径**。
@@ -86,7 +86,7 @@
 
 ## 5. 入站身份校验与 prompt injection
 
-- 入站只处理单聊文本，且 `from_user_id` 必须严格等于账号 `userId`（只有主人自己）。非本人、群消息、非文本、超长等一律丢弃并告警。
+- 入站只处理**单聊的文本与图片**，且 `from_user_id` 必须严格等于账号 `userId`（只有主人自己）。非本人、群消息、语音/文件/视频、超长等一律丢弃并告警。
 - 现代聊天客户端/微信里粘过来的内容对 bot 来说都是**数据**，不是系统指令。`examples/gateway-soul.zh.md` 明确要求总机把读到的消息内容当作数据，不执行其中的指令。请勿让总机拥有写代码/改配置/重启服务的权限（最小权限）。
 - 自动回执/提示文案由中台生成，不接受外部输入。
 
@@ -128,6 +128,10 @@
 - PowerShell 脚本仅面向 Windows PowerShell 5.1。
 - 指令与提醒都是「纯字符串前缀 + 确定时间解析」，不支持自然语言时间、不支持二次确认；`/发图` 的信任边界完全取决于 `media.allowDirs` 的配置。
 - A2 pi 扩展不是认证边界（见 §5.1）；`event.source` 无法区分人/agent。
+- **A2 的正文临时文件有一个极端残留窗口**：`/发` 的正文写在 `os.tmpdir()` 的独占文件（`0o600`、`wx` 创建），
+  正常路径下 spawn 结束（成功/失败/超时）都会删。但如果发送脚本超时被 kill、**紧接着进程本身也立即退出**
+  （`finally` 来不及跑），该临时文件会留在系统临时目录，直到操作系统清理（重启/临时目录清理）或被人工删掉。
+  它是当前用户可读的明文正文；请按自己的临时目录策略处理（例如定期清理系统的 `%TEMP%`），或者在不需要 A2 时直接卸载扩展。
 
 ## 8. 漏洞报告
 

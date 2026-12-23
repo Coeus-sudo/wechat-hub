@@ -76,7 +76,15 @@
 | `dispatch.timeoutMs` | `30000` | `orca orchestration send` 子进程超时 |
 | `dispatch.maxPendingDispatch` | `20` | 待分发队列上限；达到后暂停 poll（背压，不丢弃） |
 
-### 1.3 `media` 键（媒体）
+### 1.3 `media` 键（媒体，**只放运行参数**）
+
+媒体一共 11 个键，分两处、**单一来源**：
+
+- **本节 7 个运行参数**写在 `hub.json.media`；
+- **4 个策略键**（`allowDirs` / `maxBytes` / `allowedExt` / `maxItemsPerMessage`）**只能**写在 `commands.json.media`（见 §1.4）。
+
+在 `hub.json.media` 里写那 4 个键会被告警（`config_error reason=unknown_key_media_policy_moved`）并**忽略**——
+升级前把它们放在 `hub.json.media` 的部署，请搬到 `commands.json.media`。
 
 | 键 | 默认 | 说明 |
 |---|---|---|
@@ -86,58 +94,45 @@
 | `retainDays` | `7` | 入站媒体保留天数（按 mtime；`0` = 不按时间删） |
 | `retainMaxBytes` | `536870912` | 入站媒体目录总量上限；超限从最旧删到不超限 |
 | `minSendIntervalMs` | `60000` | 出站媒体最小间隔（独立于顶层 `minSendIntervalMs`） |
-| `quotaPerHour` | `6` | 出站媒体每小时上限（`0` = 不限）；超限 `throttled(reason="media_quota")` |
-| `allowDirs` | `[]` | 出站发送白名单（realpath 前缀匹配）；**空 = 媒体发送关闭** |
-| `maxBytes` | `10485760` | 出站单图上限 |
-| `allowedExt` | `.jpg .jpeg .png .gif .webp .bmp` | 出站/入站扩展名白名单（小写比较） |
-| `maxItemsPerMessage` | `1` | 单条消息最多几项媒体（MVP 固定 1） |
+| `quotaPerHour` | `6` | 出站媒体每小时上限（`0` = 不限）；超限 `throttled(reason="media_quota")`。**计数窗口复用顶层 `rateLimitWindowMs`**（默认 1 小时，不是另开的独立窗口）：改 `rateLimitWindowMs`，媒体配额窗口跟着变 |
 
-**`hub.json.media` ↔ `commands.json.media` 的覆盖关系**（重要）：
-
-- `commands.json.media` **只认 4 个策略键**：`allowDirs` / `maxBytes` / `allowedExt` / `maxItemsPerMessage`，并且**只覆盖它在文件里真的写了的键**（没写就沿用 `hub.json.media` 的值）。
-- 其余 7 个键（`dir` / `timeoutMs` / `inboundMaxBytes` / `retainDays` / `retainMaxBytes` / `minSendIntervalMs` / `quotaPerHour`）**只能写在 `hub.json.media`**；写进 `commands.json.media` 会被当成未知键告警并忽略。
-- 生效顺序：内置默认值 → `hub.json.media` → `commands.json.media`（上面 4 个键覆盖）→ `WECHAT_HUB_MEDIA_DIR`（只覆盖 `dir`，最后生效）。
-- 读不到 `commands.json` 时，4 个策略键就用 `hub.json.media` 的值；`allowDirs` 为空即「媒体发送关闭」（`/发图` 恒拒 `media_not_allowed`）。
-- `/发图` 的路径校验、出站媒体行、入站图片落盘都走同一套 realpath 白名单（见 `docs/protocol.md` §1.5 与 §3.9）。
+**fail-closed**：读不到 `commands.json`，或它的 `media` 里没写 `allowDirs`，`allowDirs` 就是空 →
+**出站媒体一律拒发**（`/发图` 回 `media_not_allowed`，媒体行 `given_up(media_not_allowed)`），不会因为「没配置」而放宽。
+路径校验细节见 `docs/protocol.md` §1.5；失败 reason 分类见 `docs/adapter-api.md` §1.7。
 
 ### 1.4 `commands.json`（指令表，部署侧文件，不进仓库）
 
-默认路径 `hub.json.commandsPath`（`<repo>/commands.json`，已在 `.gitignore` 里）。示例见 [examples/commands.example.json](../examples/commands.example.json)。
-
-```json
-{
-  "version": 1,
-  "triggers": ["/", "@<你的触发词> "],
-  "commands": {
-    "发":   { "enabled": true,  "aliases": ["send", "发消息"], "level": "P1", "maxChars": 20000 },
-    "状态": { "enabled": true,  "aliases": ["status"],        "level": "P2" },
-    "发图": { "enabled": false, "aliases": ["图片", "img"],    "level": "P1" },
-    "提醒": { "enabled": true,  "aliases": ["remind"],        "level": "P1" }
-  },
-  "media": {
-    "allowDirs": ["<发送目录绝对路径>"],
-    "maxBytes": 10485760,
-    "allowedExt": [".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"],
-    "maxItemsPerMessage": 1
-  },
-  "acl": { "denyWhenBusy": true }
-}
-```
+默认路径 `hub.json.commandsPath`（`<repo>/commands.json`，已在 `.gitignore` 里）。
+**完整示例见 [examples/commands.example.json](../examples/commands.example.json)**，字段与默认值见下表。
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
-| `version` | `1` | 未知版本只 warn |
-| `triggers` | `["/"]` | 最多 2 项。`"/"` 固定存在且不可关闭；第二项必须是 `"@<触发词> "` 形态（大小写不敏感、必须后跟空白）。其它值 warn 并忽略 |
-| `commands` | 全部 `enabled:false` | **代码只认固定命令表 `{发, 状态, 发图, 提醒}`**。配置只能 `enabled` 开关、`aliases` 改名、`level`/`maxChars` 调参；**未知命令名 warn + 忽略，不能注入新命令** |
+| `version` | `1` | 未知版本只告警 |
+| `triggers` | `["/"]` | 最多 2 项。`"/"` 固定存在且不可关闭；第二项必须是 `"@<触发词> "`（大小写不敏感、必须后跟空白）。其它值告警并忽略 |
+| `commands` | 全部 `enabled:false` | **代码只认固定命令表 `{发, 状态, 发图, 提醒}`**。只能开关/改名/调参；**未知命令名只告警 + 忽略，不能注入新命令** |
 | `commands.<n>.enabled` | `false` | 新命令/危险命令必须手动开 |
-| `commands.<n>.aliases` | `[]` | 别名（匹配不区分大小写，最多 8 个） |
+| `commands.<n>.aliases` | `[]` | 别名（不区分大小写，最多 8 个） |
 | `commands.<n>.level` | 表内默认（发 P1 / 状态 P2 / 发图 P1 / 提醒 P1） | `P0`/`P1`/`P2`，决定回复/提醒的优先级 |
 | `commands.<n>.maxChars` | `20000`（发图 512） | 参数长度上限，超过按解析失败处理（夹到 `20000`） |
-| `media` | 无 | 见 §1.3 的覆盖关系（只有 4 个策略键生效） |
-| `acl.denyWhenBusy` | `true` | 入站 `blocked` / 分发队列满 / 进程将停时，**写类命令**（`发`/`发图`/`提醒`）拒执行并回「忙，稍后再试」；只读 `/状态` 不受限 |
+| `media.allowDirs` | `[]` | **出站发送白名单**（realpath 前缀匹配）；空 = 媒体发送关闭（fail-closed） |
+| `media.maxBytes` | `10485760` | 出站单图上限 |
+| `media.allowedExt` | `.jpg .jpeg .png .gif .webp .bmp` | **入站与出站共用的扩展名白名单**：既决定能发什么，也决定收到的图片能落盘什么（不在列表里的入站图片 → `download_failed(media_bad_ext)`，文件被删） |
+| `media.maxItemsPerMessage` | `1` | 单条消息最多几项媒体；**可配，默认 1**（MVP 只发单图：超过上限即 `given_up(media_too_many)`） |
+| `acl.denyWhenBusy` | `true` | 写类命令（`发`/`发图`/`提醒`）在「进程将停（STOPPING）」或「**队列将满**」时拒执行并回「忙，稍后再试」；只读 `/状态` 不受限。「队列将满」= `pendingDispatch + 本批次已接受数 >= inbound.dispatch.maxPendingDispatch`（单看 `pendingDispatch >= 上限` 在背压停 poll 的前提下不可达，这里把真实判据写清楚） |
 
-未知顶层键（含未知命令名）不导致启动失败，只在 `hub-log.jsonl` 记 `config_error reason=unknown_key|unknown_command`。
+未知顶层键 / 未知命令名 / 类型或取值不对 → **只告警并忽略该键**（`unknown_key` / `unknown_command` / `invalid_value`），不导致启动失败。
 **读不到或解析失败** → 指令全部按「未命中」处理（消息照常转发给 bot），记一条 `commands_loaded ok=false`。
+
+#### 兼容性（行为变化与退路）—— 升级必读
+
+- **只要 `commands.json` 存在且解析通过**（哪怕四个命令全是默认的 `enabled:false`），任何以 `/` 开头（或以配置的 `@<触发词> ` + 空白开头）的入站**纯文本**都会由中台按**指令意图**处理：
+  - 命中且启用 → 本机执行（`/发` `/状态` `/发图` `/提醒`），**不再投给 bot**；
+  - 未启用 / 未知命令名 / 参数解析失败 → `executed_failed(command_disabled|command_parse_failed)` + 回一条用法，**同样不投 bot**；
+  - 该 `messageId` **被消耗**（`executing`/`executed`/`executed_failed` 都是消耗终态），服务端重投只会记 `duplicate`。
+- 换句话说：**「有没有这个文件」决定了 `/` 开头文本的语义**。主人想跟 bot 说一句以 `/` 开头的话（贴一个 `/usr/bin/...` 路径、发 `/help`、一段以 `/` 开头的 markdown）会被中台拦下，bot 看不到。
+- **带图片附件的消息例外**：caption 哪怕以 `/` 开头，也**一律走原分发路径**（不解析指令，图不会丢）。
+- 与 A2 的不对称：同样是不认识的 `/xxx`，**A2 放行**（照常进模型，fail-open），**A1 拦截**（回用法，fail-closed）。
+- **退路**：把 `commands.json` 改名/删掉 → 立即恢复旧行为（所有文本照常转发）；或把这些命令 `enabled` 关掉（只关命令，`/` 文本仍会被拦下并回用法——那是「触发前缀 = 命令意图」的固有语义）。
 
 ### 1.5 `reminders.json`（提醒表，部署侧文件，不进仓库）
 
@@ -187,7 +182,7 @@
 | 变量 | 适用 | 说明 |
 |---|---|---|
 | `WECHAT_HUB_BODY_DIR` | hub | 入站正文临时目录，默认 `<repo>/tmp/wechat-inbound` |
-| `WECHAT_HUB_MEDIA_DIR` | hub | 覆盖 `hub.json.media.dir`（媒体落地/出站建议目录；**不是**信任锚，白名单来自 `media.allowDirs`） |
+| `WECHAT_HUB_MEDIA_DIR` | hub | 覆盖 `hub.json.media.dir`（媒体落地/出站建议目录；**不是**信任锚，白名单来自 `commands.json.media.allowDirs`） |
 | `WECHAT_HUB_STUB_DIR` | hub / tests | 测试桩目录（尾斜杠自动处理），默认 `<repo>/tmp/stub` |
 | `WECHAT_HUB_TEST_STUB=1` | hub / tests | **仅测试**：允许 `apiJsPath` 落在 `WECHAT_HUB_STUB_DIR` 下；生产不要设置 |
 | `WECHAT_HUB_TEST_FAKE_ORCA=1` | hub / tests | **仅测试**：用 `WECHAT_HUB_STUB_DIR/fake-orca.mjs` 代替 Orca CLI |
@@ -276,9 +271,7 @@ powershell -ExecutionPolicy Bypass -File hub-supervisor.ps1 [-DryRun]
 
 ## 5. 可选：mailbox-direct
 
-> **已被 `examples/pi-extension/wechat-commands.ts` 取代，只保留兼容。** 旧的 `mailbox-direct.mjs` 是 tail pi 会话
-> jsonl——消息**已经进过模型**才被拦下，省不了 token，也不能可靠区分来源；pi 扩展在 `input` 事件层就拦住了（0 token，
-> 见 §7 与 `docs/architecture.md` §7）。**两套触发词不要同时启用**（否则一条消息会被处理两次），新部署优先用扩展。
+> **已被 `examples/pi-extension/wechat-commands.ts` 取代，只保留兼容**（原因见 README「安全模型」与源文件头）。新部署用扩展，**两套触发词不要同时启用**。
 
 只有显式配置才会运行；没有 `MAILBOX_DIRECT_SESSION_ID` / `MAILBOX_DIRECT_NATIVE_ID` 且没传 `-Config` 时，脚本会记一条 `not_configured` 并退出 0。
 
@@ -382,6 +375,8 @@ powershell -ExecutionPolicy Bypass -File hub-supervisor.ps1 [-DryRun]
 - 未知键、类型不对、数字键给了非数字 = **每个只写一行 stderr 告警并忽略该键**，不影响其它键；
 - 环境变量非空时，文件里的同名键被忽略（优先级见 §7 开头）；
 - 扩展日志多一个 `cfgSrc: "file" | "env"` 字段（只表示这次配置是否由配置文件补的，不含任何路径或正文）。
+- **例外（如实说明）**：配置相关的 stderr 告警会带上**配置文件自身的路径**（`... ignored key=… file=<path>`），
+  方便部署者定位；**正文、媒体路径、凭据一律不进日志**。若本机多用户且不希望路径进 stderr，请把 stderr 只重定向给可信终端。
 
 **灰度/回滚**（配合 §7 的 env 表使用，详见 `examples/pi-extension/README.md`）：扩展文件本身换新版仍需重启对应 bot chat；
 **配置**不需要——写入/修改 `wechat-commands.json` 下一条消息就生效，删掉它立即停用（回到「未配置」），

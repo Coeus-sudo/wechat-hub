@@ -118,7 +118,7 @@ export async function sendMedia({
 - **成功判口径与文本一致**：`ret`/`errcode` 缺省或 0 且 `message_id`/`msg_id`/`svr_id` 之一非空；否则不算 `delivered`。
 - **路径不进日志**：中台只记 `mediaName`（basename）/`mediaBytes`/`mediaKind`。
 
-`hub.json` 里的预检参数：`media.allowDirs`（realpath 白名单）、`media.maxBytes`、`media.allowedExt`、`media.maxItemsPerMessage`（MVP 1），详见 `docs/protocol.md` §1.5。
+预检参数（**只在 `commands.json.media`**，见 `docs/configuration.md` §1.3/§1.4）：`allowDirs`（realpath 白名单）、`maxBytes`、`allowedExt`、`maxItemsPerMessage`（默认 1）。校验规则见 `docs/protocol.md` §1.5。
 
 ### 1.5 可选导出 `downloadMedia`（入站媒体）
 
@@ -148,8 +148,8 @@ export async function downloadMedia({
 中台在 `ensureApi()` 里只做 `typeof` 探测，不改三个必需导出的硬性要求：
 
 ```js
-api.canSendMedia     = typeof api.sendMedia === 'function';
-api.canDownloadMedia = typeof api.downloadMedia === 'function';
+api.canSendMedia = typeof api.sendMedia === 'function';   // 出站媒体能力
+// 入站下载能力在使用点直接 typeof api.downloadMedia === 'function' 判定（不另存字段）
 ```
 
 | 缺什么 | 中台行为 |
@@ -163,7 +163,7 @@ api.canDownloadMedia = typeof api.downloadMedia === 'function';
 | reason | 什么时候 |
 |---|---|
 | `media_unsupported` | 适配器未导出 `sendMedia`（调用前判定） |
-| `media_not_allowed` | 路径不在 `media.allowDirs` 白名单内、含 `..`、或不是绝对路径（中台预检） |
+| `media_not_allowed` | 路径不在 `media.allowDirs` 白名单内、含 `..`、不是绝对路径，或符号链接逃逸（中台预检；规则见 `docs/protocol.md` §1.5） |
 | `media_not_found` | 文件不存在 / 无法 `stat` |
 | `media_too_large` | 超过 `media.maxBytes` |
 | `media_bad_ext` | 扩展名不在 `media.allowedExt` |
@@ -216,7 +216,7 @@ export async function sendMedia({ filePath, kind }) {
 }
 ```
 
-`hub.json.media.allowDirs` 必须包含你用它测的那个目录，否则中台预检就把它判 `media_not_allowed`（不会调用 `sendMedia`）。
+`commands.json.media.allowDirs` 必须包含你用它测的那个目录，否则中台预检就把它判 `media_not_allowed`（不会调用 `sendMedia`）。
 
 ## 4. 信任锚点与路径校验
 

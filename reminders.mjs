@@ -83,30 +83,19 @@ export function loadReminders(file, opts) {
   }
 }
 
-// saveReminders(file, data) → boolean。整文件原子写：tmp + rename（3 次 20ms 重试）+ 直写降级。
-export function saveReminders(file, data) {
-  const body = JSON.stringify({ version: REMINDERS_VERSION, reminders: (data && data.reminders) || [] });
-  const tmp = `${file}.tmp-${process.pid}`;
+// saveReminders(file, data, writeJson?) → boolean
+// 原子写由调用方注入（hub 传它自己的 atomicWriteJson，冻结 §1.5「复用 atomicWriteJson」）。
+// 不传时用一个最小实现（仅供单测）：一次 writeFileSync，无重试、无降级副本。
+export function saveReminders(file, data, writeJson) {
+  const body = { version: REMINDERS_VERSION, reminders: (data && data.reminders) || [] };
+  if (typeof writeJson === 'function') return writeJson(file, body, 'reminders_write_failed') === true;
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
-  } catch { /* 目录建不出来就让下面的写盘失败 */ }
-  try {
-    fs.writeFileSync(tmp, body, 'utf8');
-    for (let i = 0; i < 3; i += 1) {
-      try {
-        fs.renameSync(tmp, file);
-        return true;
-      } catch {
-        if (i === 2) break;
-        const until = Date.now() + 20;
-        while (Date.now() < until) { /* 短暂让出 */ }
-      }
-    }
-  } catch { /* fallthrough */ }
-  let ok = false;
-  try { fs.writeFileSync(file, body, 'utf8'); ok = true; } catch { ok = false; }
-  try { fs.unlinkSync(tmp); } catch { /* ignore */ }
-  return ok;
+    fs.writeFileSync(file, JSON.stringify(body), 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // 到点且仍 pending 的条目（不修改 data）

@@ -91,26 +91,23 @@ queued ──(可发)──> sending ──(成功)──> delivered(messageId)
 2. **条数**：`media.length > media.maxItemsPerMessage`（默认 1）→ 首行即 `given_up(reason:"media_too_many")`，不发送、不消耗配额。
 3. **body 可空**：`media` 存在时 `body` 缺省/空字符串合法（不走 `body_empty`）。无 `media` 的行行为不变。
 4. **不拆段**：`splitParts` / `maxCharsPerMessage` 只作用于 `body`；`media` 不参与分段。媒体行 `body` 非空且超 `maxCharsPerMessage` → `given_up(reason:"media_text_too_long")`（MVP 不把一张图拆成多段，也不重复发同一张图）。
-5. **发送前预检**（全部在 hub 侧完成，不通过即 `given_up`，不落发送日志原文）：
-   - `media.allowDirs`：文件 **realpath** 必须落在其中一条的 realpath 之下（`..` 段、非绝对路径、符号链接逃逸全部 `media_not_allowed`）；
-   - `media.allowedExt`（小写比较）→ 否则 `media_bad_ext`；
-   - `media.maxBytes` → 否则 `media_too_large`；文件不存在 → `media_not_found`。
+5. **发送前预检**（全部在 hub 侧完成，不通过即 `given_up`，不落发送日志原文）：文件 **realpath** 必须落在 `media.allowDirs` 之一之下（`..` 段、非绝对路径、符号链接/junction 逃逸一律拒），扩展名 ∈ `media.allowedExt`，大小 ≤ `media.maxBytes`。逐条 reason 见 `docs/adapter-api.md` §1.7。
 6. **一次调用 = 一次尝试**：hub 对媒体行**绝不自动重试**。失败一律 `given_up`，reason 分类表见 `docs/adapter-api.md` §1.7；成功写 `delivered`（带 `messageId`）。
 7. **风控节流**（唯一会产生 `throttled` 的媒体状态）：`media.quotaPerHour`（默认 6，0=不限）→ `throttled(reason:"media_quota")`；`media.minSendIntervalMs`（默认 60000，独立于 `minSendIntervalMs`）→ `throttled(reason:"media_min_interval")`。配额只计「真的调了 `sendMedia`」的次数。
 8. **崩溃恢复**：进程死在发送中（最后一行是 `sending`）时，媒体行恢复为 `given_up(reason:"media_stale")`，**不重发**（无法确认图是否已发出，重发会让主人收到两张）。纯文本行的 stale `sending` 仍是原来的 `retried` 行为。
 9. **脱敏**：`sending` / `delivered` / `given_up` / `throttled` 行可带 `mediaName`（`path.basename`）、`mediaBytes`（数字）、`mediaKind`；**禁止**出现 `path` 原值。`media[].path` 只存在于首行（生产者写的本地数据文件，与 `body` 原文同级）。
 10. **旧行兼容**：无 `media` 的老行=纯文本，行为一字不变。
 
-媒体行的状态机：
+媒体行的状态机（reason 不在此重复：失败分类表见 `docs/adapter-api.md` §1.7，配额/间隔的 reason 见上面第 7 条）：
 
 ```
 queued ──> sending ──(成功)──> delivered(messageId, mediaName/mediaBytes/mediaKind)
-   │          └─(任何失败)──> given_up(reason=media_*)
-   ├─(媒体配额/间隔未到)──> throttled(reason="media_quota"|"media_min_interval")
-   └─(预检不通过)──> given_up(reason=media_not_allowed|media_not_found|media_bad_ext|media_too_large|media_too_many|media_text_too_long)
+   │          └─(任何失败)──> given_up
+   ├─(媒体配额/间隔未到)──> throttled
+   └─(预检不通过)──> given_up（不写 sending，不消耗配额）
 ```
 
-对应的 `hub.json` 键：`media.dir`（媒体目录，env `WECHAT_HUB_MEDIA_DIR` 覆盖）、`media.timeoutMs`（默认 90000）、`media.minSendIntervalMs`（60000）、`media.quotaPerHour`（6）、`media.allowDirs`（默认 `[]` = 媒体发送关闭）、`media.maxBytes`（10485760）、`media.allowedExt`（6 个图片扩展名）、`media.maxItemsPerMessage`（1）。
+配置落点（**单源**）：运行参数 `media.dir`（env `WECHAT_HUB_MEDIA_DIR` 覆盖）/`timeoutMs`/`minSendIntervalMs`/`quotaPerHour` 在 `hub.json.media`；4 个策略键 `media.allowDirs`（默认 `[]` = 媒体发送关闭）/`maxBytes`/`allowedExt`/`maxItemsPerMessage` **只在 `commands.json.media`**（见 `docs/configuration.md` §1.3/§1.4）。
 
 ## 2. `hub-log.jsonl`
 
@@ -295,6 +292,7 @@ received(带 command/commandId) ──> executing ──> executed          （�
 ```
 
 - **不经过 `dispatchToBot`**：不 spawn `orca orchestration send`、不投会话、0 token；`scheduleAck` 对指令永不触发（它只在分发成功分支被调），所以指令消息**不会有 20 秒兜底回执**。
+- **兼容性（重要）**：`commands.json` 存在且可解析时，`/` 或 `@<触发词> ` 开头的入站**纯文本**一律按指令意图处理（未启用/未知命令/解析失败也落 `executed_failed` + 回用法），**不再投给 bot**，且该 `messageId` 被消耗（重投只记 `duplicate`）；**带图片附件的 caption 例外**，一律走原分发路径。退路 = 改名/删除 `commands.json`。详见 `docs/configuration.md` §1.4「兼容性」。
 - `received` 行带 `command`（canonical 名）与 `commandId`（`cmd:<messageId>`，仅日志/恢复用）；幂等仍以 `messageId` 进 `seen`。
 - 回复统一走 outbox：`origin:"gateway"` + `ref:"inbound:<mid>"` + `type:"reply"`，`level` 取命令表（`发` P1 / `发图` P1 / `提醒`、`状态`、用法与忙提示 P2）。`/发` 的正文就是回复本身；`/发图` 入的是一条带 `media` 的回复行（走 §1.5 媒体链路）。
 - `executed_failed.reason`：`command_disabled`（未启用）| `command_parse_failed`（未知命令名 / 缺参数 / 超长 / 提醒时间解析失败）| `command_busy`（`acl.denyWhenBusy` 生效时）| `/发图` 的 `media_*`（白名单/超限/坏扩展名/不存在）| `command_failed`（落盘失败）| `command_exception`。

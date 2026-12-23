@@ -42,11 +42,6 @@ export function mediaTimeoutMs(mcfg) {
   return (n !== null && n >= 1000) ? n : DEFAULT_MEDIA_TIMEOUT_MS;
 }
 
-export function mediaMaxItems(mcfg) {
-  const n = numOrNull(mcfg && mcfg.maxItemsPerMessage);
-  return (n !== null && n >= 1) ? Math.floor(n) : 1;
-}
-
 // 校验一个「准备发出」的本地文件是否在发送白名单内。
 // 风格对齐 wechat-hub.mjs 的 validateTrustSurface：先词法挡 `..`，再 realpath 前缀匹配。
 // 返回 { ok:true, abs, ext, mime, bytes } 或 { ok:false, reason }；
@@ -113,19 +108,6 @@ export function classifyMediaError(respOrErr, hint) {
   return 'send_rejected';
 }
 
-// 与 wechat-hub.mjs 的 judgeResponse 同口径的成功判定（hub 会把自己的判定函数传进来，
-// 这里的实现供单元测试/未来复用；改一处必须同时改另一处）。
-export function judgeSendResult(resp) {
-  const ret = (resp && resp.ret !== undefined && resp.ret !== null) ? Number(resp.ret) : null;
-  const errcode = (resp && resp.errcode !== undefined && resp.errcode !== null) ? Number(resp.errcode) : null;
-  const errmsg = (resp && resp.errmsg) ? String(resp.errmsg) : null;
-  const mid = resp ? (resp.message_id ?? resp.msg_id ?? resp.svr_id) : null;
-  if (ret !== null && ret !== 0) return { ok: false, reason: 'ret_nonzero', ret, errcode, errmsg, messageId: null };
-  if (errcode !== null && errcode !== 0) return { ok: false, reason: 'errcode', ret, errcode, errmsg, messageId: null };
-  if (mid === null || mid === undefined || mid === '') return { ok: false, reason: 'no_message_id', ret, errcode, errmsg, messageId: null };
-  return { ok: true, reason: null, ret, errcode, errmsg, messageId: String(mid) };
-}
-
 function withTimeout(promise, timeoutMs) {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -149,6 +131,7 @@ function withTimeout(promise, timeoutMs) {
 // 返回统一形状：
 //   { ok, reason, messageId?, name, bytes, kind, mime, ext, timeoutMs?, ret?, errcode?, errmsg?, phase }
 // 其中 name = path.basename（**绝不返回/记录完整路径**：状态行与日志只许 basename + bytes + kind）。
+// judge(resp) 必传：直接用 hub 的 judgeResponse（成功判定只有一份实现）。
 // onAttempt(info) 在真正调适配器之前同步调用一次，供 hub 写 `sending` 行与消耗媒体配额。
 export async function attemptSendMedia({ api, m, acct, cfg, judge, onAttempt }) {
   const mcfg = (cfg && cfg.media) || {};
@@ -202,7 +185,7 @@ export async function attemptSendMedia({ api, m, acct, cfg, judge, onAttempt }) 
       ...sendAudit,
     };
   }
-  const outcome = typeof judge === 'function' ? judge(resp) : judgeSendResult(resp);
+  const outcome = judge(resp); // judge = hub 的 judgeResponse（同一套成功判定，不另写一份）
   if (outcome && outcome.ok) {
     return {
       ok: true, reason: null, messageId: outcome.messageId,

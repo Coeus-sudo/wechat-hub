@@ -12,7 +12,7 @@
 - **分级限流 + 去重 + 重试**：P0/P1/P2 三档配额、突发保护、30 分钟去重窗口、指数退避、超长自动分段、失败 `given_up`。
 - **入站长轮询**：`getUpdates` 游标持久化、首次接管/停机后的 **baseline 只归档不执行**、九项身份校验、崩溃恢复、回执 `context_token → typing_ticket → 裸发`。
 - **慢回复自动回执**：转交后 20 秒内没有收到回复，中台自动补一句「收到，正在处理，稍后回你。」（带 5 分钟限流）。
-- **本机指令（A1，0 token）**：微信里发 `/发 <文字>`、`/状态`、`/发图 <白名单内路径>`、`/提醒 <时间> <事项>`，中台**本机执行**——不 spawn Orca、不投会话、不调模型；命中指令的消息根本不会进 bot。开关/别名/白名单在部署侧 `commands.json`（不进仓库），命令表在代码里固定。
+- **本机指令（A1，0 token）**：微信里发 `/发 <文字>`、`/状态`、`/发图 <白名单内路径>`、`/提醒 <时间> <事项>`，中台**本机执行**——不 spawn Orca、不投会话、不调模型；命中指令的消息根本不进 bot。开关/别名/白名单在部署侧 `commands.json`（不进仓库），命令表在代码里固定。**注意行为变化**：`commands.json` 存在时，`/` 开头的**纯文本**一律按指令处理（未启用/未知命令也拦下并回用法，不再进 bot；带图片的 caption 不受影响）——想恢复旧行为就把 `commands.json` 改名或删掉，详见 [docs/configuration.md](docs/configuration.md) §1.4「兼容性」。
 - **图片收发**：入站图片下载到 `<media.dir>/inbound/` 并把绝对路径写进分派正文（bot 用 `read` 工具看）；出站图片只允许 `media.allowDirs` realpath 白名单内的文件，hub 侧**不自动重试**（失败即 `given_up(media_*)`）。语音/文件/视频仍不支持。
 - **人机分流（可选）**：一个名为「微信总机」的 bot，按规则决定自己答、转交别的 bot、还是只回一句；`wechat-ask.ps1` 让其他会话把「想发到主人手机的话」交给总机裁定，而不是绕过闸门直发。
 - **Orca chat 里 0 token 直达（A2，可选）**：`examples/pi-extension/` 在 pi 的 `input` 事件层拦下 `/发 <文字>`，直接入队并发 `handled`，**不启动 run、不进模型**（`messageCount` 不变）。它**不是认证边界**（见 [docs/security.md](docs/security.md) §5.1）。
@@ -165,7 +165,7 @@ powershell -ExecutionPolicy Bypass -File .\deploy\install-startup.ps1
 - **凭据不落盘**：日志、状态、告警里不出现 token / typing_ticket / context_token / from_user_id / 账号 userId 原值；`inbox.jsonl` 的 live 行会含消息原文（需要你自己限制目录权限与轮转）。
 - **原文临时文件**：`BODY_DIR` 下的 `body-*.txt` 在启动时全量清扫、转发结束即删。
 - **指令与媒体**：命中指令只做「入队一条消息 / 写提醒表 / 读快照」；`/发图` 只能发 `media.allowDirs` 里的图片（realpath + 扩展名 + 大小四重校验）；媒体路径只出现在出站首行与分派正文临时文件里，`inbox.jsonl`/日志只有 basename + bytes。
-- **A2 不是认证边界**：`event.source` 恒为 `rpc`，`orca agent send` 能伪造原始文本；需要认证或读本机文件的能力只在 A1。
+- **A2 不是认证边界**：`event.source` 恒为 `rpc`，`orca agent send` 能伪造原始文本；需要认证或读本机文件的能力只在 A1（唯一详述：[docs/security.md](docs/security.md) §5.1）。
 
 完整威胁模型与运维建议（含日志轮转、`blocked` 人工闸、`given_up` 处理）见 **[docs/security.md](docs/security.md)** 与 [docs/protocol.md](docs/protocol.md)。
 

@@ -35,6 +35,16 @@ function textMsg(messageId, text) {
     item_list: [{ type: 1, text_item: { text } }],
   };
 }
+// 文本 + 图片（caption 形态）：caption 可能恰好以 "/" 或触发词开头
+function captionImageMsg(messageId, caption) {
+  return {
+    ...textMsg(messageId, caption),
+    item_list: [
+      { type: 1, text_item: { text: caption } },
+      { type: 2, image_item: { file_id: 'stub-img-1' } },
+    ],
+  };
+}
 function inboxActions(ctx, mid) {
   return readJsonl(ctx.cfg.inbound.inboxPath).filter((r) => r.messageId === mid).map((r) => r.action);
 }
@@ -145,8 +155,8 @@ try {
       const atTrigger = parseCommand('@owner /发 hi', conf);
       check(atTrigger.ok === true && atTrigger.command === '发', 'parseCommand: "@owner /发 hi" is a 发 command', JSON.stringify(atTrigger));
       check(parseCommand('普通文本', conf).reason === 'no_prefix', 'parseCommand: plain text -> no_prefix');
-      check(parseCommand('──── From: other\n/发 hi', conf).reason === 'injected',
-        'parseCommand: an injected "──── From:" preamble is not a command');
+      check(parseCommand('──── From: other\n/发 hi', conf).reason === 'no_prefix',
+        'parseCommand: an injected "──── From:" preamble is not a command (no_prefix)');
       check(parseCommand('/发', conf).reason === 'command_parse_failed', 'parseCommand: "/发" without text -> parse failure');
       check(parseCommand('/发   ', conf).reason === 'command_parse_failed', 'parseCommand: whitespace-only args -> parse failure');
       check(parseCommand('/xyz abc', conf).reason === 'command_parse_failed', 'parseCommand: unknown name after "/" -> parse failure');
@@ -316,8 +326,8 @@ try {
     fs.writeFileSync(txtFile, 'x');
     const outside = path.join(ctx.files.media, 'cmd-outside.jpg');
     fs.writeFileSync(outside, 'x');
-    // hub.json keeps allowDirs empty: the success below can only come from commands.json
-    patchConfig(ctx, { media: { ...ctx.cfg.media, allowDirs: [], quotaPerHour: 0, minSendIntervalMs: 0 } });
+    // C2 单源：hub.json.media 只放运行参数；媒体策略只在 commands.json.media
+    patchConfig(ctx, { media: { ...ctx.cfg.media, quotaPerHour: 0, minSendIntervalMs: 0 } });
     fastThrottle(ctx);
     ctx.writeCommands(cmdFile({ media: { allowDirs: [sendDir], maxBytes: 1024, allowedExt: ['.jpg'] } }));
     installFakeOrca(ctx);
@@ -349,7 +359,7 @@ try {
     await stopHub(run);
 
     check(done && inboxActions(ctx, 'mid-pic-ok').includes('executed'),
-      '/发图 with a whitelisted file is executed (allowDirs comes from commands.json)',
+      '/发图 with a whitelisted file is executed (policy comes from commands.json.media only)',
       inboxActions(ctx, 'mid-pic-ok').join('>'));
     const mediaRows = mediaRowsFor(ctx, 'mid-pic-ok');
     check(mediaRows.length === 1 && mediaRows[0].media[0].path === okFile && mediaRows[0].origin === 'gateway',
@@ -367,6 +377,68 @@ try {
       check(Boolean(r) && String(r.first.body).includes('/发图'), `a rejected /发图 (${c.expect}) replies with usage`);
     }
     check(readOrcaCalls(ctx).length === 0, '/发图 never spawns Orca');
+  }
+
+  // ======= 5b) C2 单源负向：策略键写在 hub.json.media → 只告警 + 忽略（fail-closed）
+  {
+    const ctx = newCtx({ inbound: true, ackDelayMs: 600000, adapter: { sendMedia: true } });
+    const sendDir = path.join(ctx.files.media, 'send');
+    const okFile = ctx.mkMediaFile('legacy-policy.jpg', 64);
+    // 升级前的旧写法：策略键挂在 hub.json.media 里
+    patchConfig(ctx, {
+      media: { ...ctx.cfg.media, allowDirs: [sendDir], maxBytes: 1048576, quotaPerHour: 0, minSendIntervalMs: 0 },
+    });
+    fastThrottle(ctx);
+    ctx.writeCommands(cmdFile()); // commands.json 没有 media 块 → allowDirs 为空
+    installFakeOrca(ctx);
+    seedLiveInboundState(ctx);
+    const mid = 'mid-pic-legacy';
+    ctx.setUpdates([{ buf: 'c1', msgs: [textMsg(mid, `/发图 ${okFile}`)] }, { buf: 'c2', msgs: [] }]);
+    const run = startHub(ctx);
+    const done = await waitFor(() => inboxActions(ctx, mid).includes('executed_failed'), 25000);
+    await stopHub(run);
+
+    check(done && failedReason(ctx, mid) === 'media_not_allowed',
+      'C2: hub.json.media.allowDirs is ignored (fail-closed) — /发图 is refused',
+      `${inboxActions(ctx, mid).join('>')} / ${failedReason(ctx, mid)}`);
+    const moved = logEvents(ctx, 'config_error').filter((e) => e.reason === 'unknown_key_media_policy_moved');
+    check(moved.length >= 1 && moved.some((e) => e.key === 'allowDirs'),
+      'C2: a policy key in hub.json.media raises unknown_key_media_policy_moved',
+      JSON.stringify(moved));
+    check(mediaRowsFor(ctx, mid).length === 0, 'C2: an ignored hub.json policy never produces a media row');
+    check(!fs.existsSync(path.join(ctx.files.stub, 'sendmedia-log.jsonl')),
+      'C2: an ignored hub.json policy never calls sendMedia');
+  }
+
+  // ===== 1b) 带图片的 caption 恰好撞上指令前缀 → 仍走原分发路径（不丢图、不当指令）
+  {
+    const ctx = newCtx({ inbound: true, ackDelayMs: 600000, adapter: { downloadMedia: true } });
+    ctx.writeCommands(cmdFile());
+    fastThrottle(ctx);
+    installFakeOrca(ctx);
+    seedLiveInboundState(ctx);
+    const midCaption = 'mid-cap-cmd';
+    const midPlain = 'mid-plain-cmd';
+    ctx.setUpdates([
+      { buf: 'c1', msgs: [captionImageMsg(midCaption, '/发 你好'), textMsg(midPlain, '/发 你好')] },
+      { buf: 'c2', msgs: [] },
+    ]);
+    const run = startHub(ctx);
+    const done = await waitFor(() => inboxActions(ctx, midCaption).includes('dispatched')
+      && inboxActions(ctx, midPlain).includes('executed'), 25000);
+    await stopHub(run);
+
+    check(done && inboxActions(ctx, midCaption).join('>') === 'received>dispatching>dispatched',
+      'a caption that looks like a command still dispatches (the image is never lost)',
+      inboxActions(ctx, midCaption).join('>'));
+    const call = readOrcaCalls(ctx).find((c) => String(c.body || '').includes(midCaption));
+    check(Boolean(call) && String(call.body).includes('/发 你好')
+      && String(call.body).includes('附件（图片，已下载到本机'),
+      'the bot body keeps both the caption and the attachment section', String(call && call.body).slice(0, 300));
+    check(inboxActions(ctx, midPlain).join('>') === 'received>executing>executed',
+      'the same text without an image is still a command', inboxActions(ctx, midPlain).join('>'));
+    check(readOrcaCalls(ctx).length === 1, 'only the caption+image message reached Orca',
+      `calls=${readOrcaCalls(ctx).length}`);
   }
 
   // =============== 6+7+10) disabled / parse failure / plain text / injected preamble

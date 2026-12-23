@@ -141,9 +141,9 @@ const CFG = {
   reminderRetainDays: 7,
   // P1：入站配置（loadConfig 会把 hub.json.inbound 浅合并进来；嵌套 dispatch 单独合并）
   inbound: { ...INBOUND_DEFAULTS, dispatch: { ...INBOUND_DEFAULTS.dispatch } },
-  // WP1：媒体（hub.json.media 浅合并；env WECHAT_HUB_MEDIA_DIR 覆盖 dir）
-  // 出站预检的 allowDirs/maxBytes/allowedExt/maxItemsPerMessage 与指令集共用同一套
-  // 策略键：部署侧 commands.json.media 落地后由它覆盖这里的默认值（docs/protocol.md §1.5）。
+  // 媒体（hub.json.media 浅合并；env WECHAT_HUB_MEDIA_DIR 覆盖 dir）。
+  // 下列带 * 的 4 个策略键是**内置默认值**，部署侧**只能**在 commands.json.media 里配（单源，复审 C2）；
+  // 在 hub.json.media 里写它们会被告警并忽略（见 loadConfig）。
   media: {
     dir: path.join(SCRIPT_DIR, 'tmp', 'wechat-media'),
     timeoutMs: 90000,
@@ -152,12 +152,15 @@ const CFG = {
     retainMaxBytes: 536870912,
     minSendIntervalMs: 60000,
     quotaPerHour: 6,
+    // * 策略键：内置默认值，只能在 commands.json.media 覆盖（allowDirs 默认空 = 媒体发送 fail-closed）
     allowDirs: [],
     maxBytes: 10485760,
     allowedExt: ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp'],
     maxItemsPerMessage: 1,
   },
 };
+// 只能出现在 commands.json.media 的 4 个策略键（复审 C2）
+const MEDIA_POLICY_KEYS = ['allowDirs', 'maxBytes', 'allowedExt', 'maxItemsPerMessage'];
 
 // ---------------------------------------------------------------- CLI args
 const ARGV = process.argv.slice(2);
@@ -267,8 +270,16 @@ function loadConfig() {
     if (k === 'rateLimits' && j[k] && typeof j[k] === 'object') {
       CFG.rateLimits = { ...CFG.rateLimits, ...j[k] };
     } else if (k === 'media' && j[k] && typeof j[k] === 'object') {
-      // WP1：media 浅合并（缺键用默认值），未知子键只落值不报错
-      CFG.media = { ...CFG.media, ...j[k] };
+      // 复审 C2：媒体策略 4 键**单源**在 commands.json.media（冻结 §1.4）。hub.json.media 只放运行参数
+      // （dir/timeoutMs/inboundMaxBytes/retainDays/retainMaxBytes/minSendIntervalMs/quotaPerHour）。
+      // 在 hub.json.media 里写了策略键 → 告警并忽略（fail-closed：allowDirs 不会因此变宽）。
+      const raw = { ...j[k] };
+      for (const moved of MEDIA_POLICY_KEYS) {
+        if (!(moved in raw)) continue;
+        warnings.push({ event: 'config_error', id: null, reason: 'unknown_key_media_policy_moved', key: moved, source: 'hub.json.media' });
+        delete raw[moved];
+      }
+      CFG.media = { ...CFG.media, ...raw };
     } else if (k === 'inbound' && j[k] && typeof j[k] === 'object') {
       // P1：inbound 整体合并入默认值（缺键用默认值，未知子键只落值不报错）
       const raw = j[k];
@@ -814,11 +825,7 @@ async function ensureApi() {
     }
     // WP1（§1.1）：媒体能力只做 typeof 探测，缺谁降级谁（media_unsupported），绝不变必需。
     // 注意：ESM 模块命名空间对象不可写（sealed），所以拷到普通对象上再加探测位。
-    api = {
-      ...mod,
-      canSendMedia: typeof mod.sendMedia === 'function',
-      canDownloadMedia: typeof mod.downloadMedia === 'function',
-    };
+    api = { ...mod, canSendMedia: typeof mod.sendMedia === 'function' };
     return api;
   } catch {
     // T6：模块加载/形状错误不是网络错误
@@ -1799,6 +1806,11 @@ function applyCommandsConfig() {
   return COMMANDS;
 }
 
+// 提醒表落盘：复用 hub 自己的 atomicWriteJson（tmp+rename+重试+直写降级都在这里，只有一份实现）
+function saveRemindersTable() {
+  return saveReminders(CFG.remindersPath, REMINDERS, (file, obj, failReason) => atomicWriteJson(file, obj, failReason));
+}
+
 function loadRemindersTable() {
   const res = loadReminders(CFG.remindersPath, { maxTextChars: CFG.maxBodyChars });
   REMINDERS = res.data;
@@ -1810,18 +1822,15 @@ function loadRemindersTable() {
   return REMINDERS;
 }
 
-// 「忙」：STOPPING / 入站 blocked 人工闸 / 分发队列已满或本批次接受后即满。
-// 注：冻结口径是「blocked / pendingDispatch >= maxPendingDispatch / STOPPING」。单靠 pendingDispatch
-// 达不到上限——轮询环路在 pendingDispatch 达到上限时就暂停 poll（背压），所以把「本批次已接受数」
-// 也算进来（语义：队列将满），否则 acl.denyWhenBusy 在真机上是死代码。
+// 「忙」= 进程将停（STOPPING）或**队列将满**：在途分发 + 本批次已接受 >= maxPendingDispatch。
+// 为什么不是「pendingDispatch >= maxPendingDispatch」：轮询环路在 pendingDispatch 达到上限时就暂停
+// poll（背压），所以 poll 到消息时那个条件永远不成立（死条件）。判据如实写进
+// docs/configuration.md §1.4 的 acl.denyWhenBusy 一行。
 function dispatchQueueBusy(acceptedThisBatch) {
   if (STOPPING) return true;
-  if (CFG.inbound.enabled === true && INB_STATE.mode === 'blocked') return true;
   const raw = Number(CFG.inbound.dispatch && CFG.inbound.dispatch.maxPendingDispatch);
   const cap = (Number.isFinite(raw) && raw >= 1) ? Math.floor(raw) : 20;
-  if (pendingDispatch >= cap) return true;
-  if (pendingDispatch + (Number(acceptedThisBatch) || 0) >= cap) return true;
-  return false;
+  return pendingDispatch + (Number(acceptedThisBatch) || 0) >= cap;
 }
 
 // 指令回复统一走 outbox（origin:"gateway" + ref:"inbound:<mid>"）：/发 的正文就是回复本身，
@@ -1936,7 +1945,7 @@ const COMMAND_HANDLERS = {
       return { ok: false, reason: 'command_failed', replied: false };
     }
     REMINDERS = res.data;
-    if (!saveReminders(CFG.remindersPath, REMINDERS)) {
+    if (!saveRemindersTable()) {
       logEvent({ event: 'reminder_write_failed', id: safeStr(reminder.id, 80), reason: 'save_failed' });
       return { ok: false, reason: 'command_failed', replied: false };
     }
@@ -1963,8 +1972,8 @@ function executeCommand(norm, cmd, acceptedCount) {
   let r = { ok: false, reason: 'command_parse_failed', replied: false };
   try {
     if (cmd.ok === true && def) {
-      const handler = COMMAND_HANDLERS[def.handler];
-      r = (typeof handler === 'function' ? handler({ norm, cmd, accepted: acceptedCount }) : null) || r;
+      // 固定命令表内的 handler 一定存在（commands.mjs 的 COMMAND_TABLE 与这里一一对应）
+      r = COMMAND_HANDLERS[def.handler]({ norm, cmd, accepted: acceptedCount });
     } else {
       // 未启用 / 参数解析失败：回用法，不执行（§1.3：落 executed_failed 消耗终态）
       const body = cmd.reason === 'command_disabled'
@@ -2026,9 +2035,7 @@ function scanDueReminders() {
   if (cleaned.removed) dirty = true;
   if (dirty) {
     REMINDERS = cleaned.data;
-    if (!saveReminders(CFG.remindersPath, REMINDERS)) {
-      logEvent({ event: 'reminder_write_failed', id: null, reason: 'save_failed' });
-    }
+    if (!saveRemindersTable()) logEvent({ event: 'reminder_write_failed', id: null, reason: 'save_failed' });
   }
 }
 
@@ -2718,7 +2725,11 @@ function handleLiveBatch(r) {
     seenAdd(norm.messageId);
     // WP3（§1.3/#14）：指令路由插入点——seenAdd/appendInbox(received) 之后、enqueueDispatch 之前。
     // 命中指令（含「看起来是但没执行」的未启用/解析失败）→ 本地处理，不进 accepted。
-    const cmd = (COMMANDS.ok === true && norm.text) ? parseCommand(norm.text, COMMANDS) : { ok: false, reason: 'no_prefix' };
+    // 带图片附件的消息**一律**走原分发路径：caption 可能刚好以 "/" 或触发词开头（比如 caption 写了
+    // "/发 你好"），把它当指令执行会把图静默丢掉。图片只能走 mediaItem → download → 分发。
+    const cmd = (COMMANDS.ok === true && norm.text && !norm.meta.mediaItem)
+      ? parseCommand(norm.text, COMMANDS)
+      : { ok: false, reason: 'no_prefix' };
     const isCmd = cmd.ok === true || cmd.reason === 'command_disabled' || cmd.reason === 'command_parse_failed';
     if (isCmd) {
       norm.meta.command = cmd.command || null;

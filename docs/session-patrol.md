@@ -14,6 +14,8 @@
   → **分支①（压缩）是主线且默认唯一启用**；分支②（换新会话）只是配置里默认关闭的退路。
 - 2026-12-23 16:41：「已开票的都做」→ 分支②按设计报告 §4 剧本**实现并测到**，但 `rotate.enabled`
   默认 `false`，是否打开由主人部署时决定。
+- 2026-12-23 19:21：压缩阈值按会话分设——收信箱 `100000`、发信箱 `300000`、主聊天 `500000`；
+  仍每 8 小时统一检查三个会话，各自超阈值才压（「不定时」= 以上次检查时间为起点的滚动 8 小时，不是整点定时）。
 
 ## 1. 运行模式
 
@@ -24,7 +26,7 @@
 | `--dry-run` | 只量只打印判定：**零写盘零副作用**（不发 `orca agent send`、不写记忆、不发微信、不占锁、不写 state/log）。 |
 | `--check-only` | 供 Orca automation 的 `--precheck` 用：超阈值且没有跳过条件 → `exit 0`；否则 `exit 1`（内部错误 `2`）。同样零副作用。 |
 | `--only <inbox\|mailbox\|home>` | 只处理一个会话。**只接受这三个值**（大小写不敏感；支持 `--only=inbox` 等号写法）；其它值（含拼写错误、`inbox,home` 这种多值）→ **参数错误**：stderr 报错 + 提示 `--help`，退出码 `2`，**不做任何动作、不写 state/log/锁**。 |
-| `--threshold <n>` | 临时覆盖阈值（不写回配置）。**必须是正整数**（`1e3` 这种能解析成整数的写法也接受）；`abc`/`10万`/`0`/`-5`/`1.5` 等 → **参数错误**，退出码 `2`，同样零动作零写盘。 |
+| `--threshold <n>` | 临时覆盖**所有会话**的阈值（不写回配置）。**必须是正整数**（`1e3` 这种能解析成整数的写法也接受）；`abc`/`10万`/`0`/`-5`/`1.5` 等 → **参数错误**，退出码 `2`，同样零动作零写盘。 |
 | `--config <path>` | 配置文件路径，默认脚本同目录的 `session-patrol.json`。 |
 | `--help` | 帮助。 |
 
@@ -33,7 +35,7 @@
 > 参数错误（上面 `--only` / `--threshold` 的非法值）在**读配置之前**就退出：不读配置、不建 io、
 > 不写 `state`/日志/锁、不调用任何 `orca` 命令 —— 所以「参数写错」绝不会变成「对三个会话动手」。
 
-三个会话（同一套规则、同一阈值、同一间隔）：
+三个会话（同一套规则、统一 8 小时滚动检查；阈值可按会话分设，未设时回退全局阈值）：
 
 | 键 | 会话 | id 来源 |
 |---|---|---|
@@ -54,7 +56,8 @@
 | 键 | 默认 | 含义 |
 |---|---|---|
 | `enabled` | `true` | 总开关；`false` = 整轮跳过（`skipped` + `round_skipped` 日志） |
-| `thresholdTokens` | `100000` | 阈值（严格大于才算超） |
+| `thresholdTokens` | `100000` | 全局默认/回退阈值（严格大于才算超）；会话可用 `chats.<key>.thresholdTokens` 覆盖 |
+| `chats.<inbox\|mailbox\|home>.thresholdTokens` | 空 = 回退 `thresholdTokens` | 会话级压缩阈值（正整数，严格大于才算超）；本机部署值：收 `100000` / 发 `300000` / 主聊天 `500000` |
 | `intervalHours` | `8` | 巡检间隔（`--due` 用） |
 | `orcaBin` | `orca` | Orca CLI 可执行文件（PATH 里能直接跑 `orca` 时留空/写 `orca`；否则写绝对路径）。也可以指向一个 `.mjs`/`.js` **包装器**（用当前 `node` 执行它；自测与特殊部署用，`tests/smoke-patrol.mjs` 的 CLI 用例就是这么做的） |
 | `orcaDbPath` | 空 = `%APPDATA%\orca\agent-session-domain.db`（或 `ORCA_USER_DATA_PATH`） | Orca 会话库（只读） |
@@ -80,7 +83,7 @@
 | `notify.enabled` | `true` | 是否发微信 |
 | `notify.urgency` | `normal` | 成功通知的 `-Urgency` |
 | `notify.alertUrgency` | `high` | 失败/熔断/换新会话失败的 `-Urgency` |
-| `limits.maxActionsPerRun` | `1` | 单轮最多动作几个会话（其余标 `pending` 下轮） |
+| `limits.maxActionsPerRun` | `1` | 单轮最多动作几个会话（其余标 `pending` 下轮）；三会话同一轮达标就压的部署可设 `3` |
 | `limits.maxConsecutiveFails` | `3` | 连续失败上限 → 熔断文件 + high 告警 |
 | `limits.minUptimeMs` | `600000` | 中台启动后多少毫秒内不动手（10 分钟） |
 | `chats.inbox/mailbox/home.enabled` | `true` | 每会话灰度开关；`label` 只是通知里的显示名（默认为收信箱/发信箱/主聊天） |
@@ -240,7 +243,8 @@ fail-safe 总则：**数据源读不到一律跳过，绝不猜**。
 
 ## 8. 安全保护
 
-- `limits.maxActionsPerRun`（默认 1）：单轮最多动 1 个会话，其余写 state `pending:true` 留待下轮。
+- `limits.maxActionsPerRun`（默认 1）：单轮最多动 N 个会话，其余写 state `pending:true` 留待下轮；
+  本机三会话统一检查的部署设 `3`，同一轮可依次处理所有达标会话。
 - 熔断：连续 `limits.maxConsecutiveFails`（默认 3）次失败 → 写 `session-patrol.circuit` + high 告警；
   之后每轮跳过（`skipped` + `circuit_open`），直到**人工删除熔断文件**。
 - 日志脱敏：会话 id 只写 `hash8` 短哈希 + 标签；不写 chat GUID、不写本机绝对路径（备份/扩展路径只写

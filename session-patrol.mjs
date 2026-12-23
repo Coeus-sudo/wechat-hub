@@ -315,9 +315,16 @@ export function normalizeConfig(raw, opts = {}) {
   cfg.chats = {}
   for (const key of CHAT_KEYS) {
     const one = chats[key] && typeof chats[key] === 'object' && !Array.isArray(chats[key]) ? chats[key] : {}
+    let perChatThreshold = null
+    if (one.thresholdTokens !== undefined) {
+      const n = positiveInt(one.thresholdTokens, 0)
+      if (n > 0) perChatThreshold = n
+      else bad(`chats.${key}.thresholdTokens`)
+    }
     cfg.chats[key] = {
       label: typeof one.label === 'string' && one.label.trim() ? one.label.trim() : CHAT_LABELS[key],
       enabled: boolOr(one.enabled, CONFIG_DEFAULTS.chats[key].enabled),
+      thresholdTokens: perChatThreshold,
     }
     if (one.enabled !== undefined && typeof one.enabled !== 'boolean') bad(`chats.${key}.enabled`, 'invalid_type')
     // chats.*.hubKey 已按主人决定删除（不换会话就不需要轮换键）→ 当未知键记录，不中断
@@ -397,6 +404,15 @@ export function compactionObservedAfter({ lastCompaction, requestedAt, linesBefo
 // 阈值边界：严格大于才算超（= 阈值不动手）。
 export function overThreshold(tokens, thresholdTokens) {
   return typeof tokens === 'number' && Number.isFinite(tokens) && tokens > thresholdTokens
+}
+
+// 分会话阈值：命令行 override（只用于手动验收/排障） > chats.<key>.thresholdTokens > 全局 thresholdTokens
+export function effectiveThreshold(cfg, key, override = 0) {
+  if (Number.isInteger(override) && override > 0) return override
+  const chat = cfg && cfg.chats && cfg.chats[key]
+  const own = chat && chat.thresholdTokens
+  if (Number.isInteger(own) && own > 0) return own
+  return cfg.thresholdTokens
 }
 
 export function isSameLocalDay(isoText, now = new Date()) {
@@ -946,9 +962,8 @@ export async function runRound(ctx) {
   const mode = ctx.mode || 'once'
   const readOnly = mode === 'dry_run' || mode === 'check_only'
   const only = ctx.only && CHAT_KEYS.includes(ctx.only) ? ctx.only : ''
-  const threshold = Number.isInteger(ctx.thresholdOverride) && ctx.thresholdOverride > 0
-    ? ctx.thresholdOverride
-    : cfg.thresholdTokens
+  const thresholdOverride = Number.isInteger(ctx.thresholdOverride) && ctx.thresholdOverride > 0 ? ctx.thresholdOverride : 0
+  const threshold = thresholdOverride || cfg.thresholdTokens
   const now0 = io.now()
 
   const result = {
@@ -1065,10 +1080,12 @@ export async function runRound(ctx) {
 
   // ---- 量 token（先量再判：--dry-run 要能看到数字与判定）
   for (const key of CHAT_KEYS.filter((k) => !only || k === only)) {
+    const chatThreshold = effectiveThreshold(cfg, key, thresholdOverride)
     const chat = {
       key,
       label: cfg.chats[key].label,
       enabled: cfg.chats[key].enabled,
+      thresholdTokens: chatThreshold,
       resolved: !!ids[key],
       realId: ids[key] || '',
       chatHash: ids[key] ? hash8(ids[key]) : '',
@@ -1096,14 +1113,14 @@ export async function runRound(ctx) {
     chat.tokens = usage.tokens
     chat.messages = usage.messages || 0
     chat.lines = usage.lines || 0
-    chat.decision = overThreshold(usage.tokens, threshold) ? 'compact' : 'ok'
+    chat.decision = overThreshold(usage.tokens, chat.thresholdTokens) ? 'compact' : 'ok'
 
     // 契约修订（WP-B）：上一轮「compression 成功但当时拿不到 tokensAfter」的会话，
     // 本轮按 jsonl 最后一条 assistant usage 复量；已回落则回填 usageVerified=true 的审计日志。
     const prev = state.chats[key]
     if (prev && prev.pendingVerify === true && prev.lastOutcome === 'success') {
       const before = Number(prev.tokensBefore) || 0
-      if (verifyUsageDrop({ tokensBefore: before, tokensAfter: usage.tokens, thresholdTokens: threshold, verifyRatio: cfg.compact.verifyRatio })) {
+      if (verifyUsageDrop({ tokensBefore: before, tokensAfter: usage.tokens, thresholdTokens: chat.thresholdTokens, verifyRatio: cfg.compact.verifyRatio })) {
         prev.pendingVerify = false
         prev.usageVerified = true
         prev.tokensAfter = usage.tokens
@@ -1192,7 +1209,7 @@ export async function runRound(ctx) {
     let failed = false
     for (const chat of candidates.slice(0, budget)) {
       if (failed) break
-      const action = await compactOne({ cfg, io, chat, state, result, log, threshold, runId: makeRunId(io.now()) })
+      const action = await compactOne({ cfg, io, chat, state, result, log, threshold: chat.thresholdTokens, runId: makeRunId(io.now()) })
       if (action.ok) { anySuccess = true; chat.decision = 'compact_done' } else { failed = true; chat.decision = 'compact_failed' }
     }
     const rotated = result.actions.some((a) => a.ok && a.mode === 'rotate')
@@ -1759,9 +1776,11 @@ export function helpText() {
     '',
     '选项：',
     '  --only <inbox|mailbox|home>  只处理一个会话（大小写不敏感；其它值 = 参数错误）',
-    '  --threshold <n>              临时覆盖阈值，必须是正整数（不写回配置；其它值 = 参数错误）',
+    '  --threshold <n>              临时覆盖所有会话的阈值，必须是正整数（不写回配置；其它值 = 参数错误）',
     '  --config <path>              配置文件路径（默认脚本同目录 session-patrol.json）',
     '  --help                       显示本帮助',
+    '',
+    '配置：thresholdTokens 为全局默认/回退；可在 chats.<inbox|mailbox|home>.thresholdTokens 按会话覆盖。',
     '',
     '分支① 压缩为主；分支② 换新会话仅作退路（rotate.enabled 默认 false，需部署时显式打开）。',
     '退出码：0 正常 / 1 压缩失败或 check-only 不满足 / 2 参数错误或内部错误',
@@ -1840,7 +1859,7 @@ async function main(argv) {
     for (const c of result.chats) {
       print(
         `dry-run ${c.key} enabled=${c.enabled ? 1 : 0} resolved=${c.resolved ? 1 : 0}`
-        + ` tokens=${c.tokens == null ? 'unknown' : c.tokens} threshold=${result.thresholdTokens}`
+        + ` tokens=${c.tokens == null ? 'unknown' : c.tokens} threshold=${c.thresholdTokens}`
         + ` decision=${c.decision}${c.reason ? ` reason=${c.reason}` : ''}`,
       )
     }

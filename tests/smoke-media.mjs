@@ -271,7 +271,7 @@ try {
     const ctx = newCtx({ adapter: { sendMedia: true }, maxCharsPerMessage: 50 });
     const a = ctx.mkMediaFile('pic-a.jpg', 64);
     const b = ctx.mkMediaFile('pic-b.jpg', 64);
-    setupMedia(ctx, { policy: { maxItemsPerMessage: 1 } });
+    setupMedia(ctx);
     appendOutboxRow(ctx, { id: 'msg_media_many', body: '', media: [{ path: a }, { path: b }] });
     appendOutboxRow(ctx, { id: 'msg_media_longtext', body: 'z'.repeat(120), media: [{ path: a }] });
     const run = startHub(ctx);
@@ -281,7 +281,7 @@ try {
 
     check(done, 'over-item / over-length media rows are rejected', `${lastStateFor(ctx, 'msg_media_many')} / ${lastStateFor(ctx, 'msg_media_longtext')}`);
     check(givenUpReason(ctx, 'msg_media_many') === 'media_too_many',
-      'media.length > maxItemsPerMessage -> media_too_many', givenUpReason(ctx, 'msg_media_many'));
+      'media.length > 1 (hard rule) -> media_too_many', givenUpReason(ctx, 'msg_media_many'));
     check(givenUpReason(ctx, 'msg_media_longtext') === 'media_text_too_long',
       'media body above maxCharsPerMessage -> media_text_too_long (no split)', givenUpReason(ctx, 'msg_media_longtext'));
     check(!rowsFor(ctx, 'msg_media_longtext').some((r) => r.part),

@@ -78,14 +78,14 @@
 
 ### 1.3 `media` 键（媒体，**只放运行参数**）
 
-媒体一共 11 个键，分两处、**单一来源**：
+媒体一共 **10 个键**，分两处、**单一来源**：
 
 - **本节 7 个运行参数**写在 `hub.json.media`；
 - **3 个策略键**（`allowDirs` / `maxBytes` / `allowedExt`）**只能**写在 `commands.json.media`（见 §1.4）。
-  单条消息**固定只发 1 项媒体**，没有可配置的条数上限。
 
-在 `hub.json.media` 里写那 4 个键会被告警（`config_error reason=unknown_key_media_policy_moved`）并**忽略**——
-升级前把它们放在 `hub.json.media` 的部署，请搬到 `commands.json.media`。
+单条消息**固定只发 1 项媒体**，没有可配置的条数上限（`maxItemsPerMessage` 已删除，写了会按未知键告警忽略）。
+在 `hub.json.media` 里写那 3 个策略键会被告警（`config_error reason=unknown_key_media_policy_moved`）并**忽略**——
+升级前把它们放在 `hub.json.media` 的部署，请搬到 `commands.json.media`；`hub.json.media` 里的其它未知子键按 `unknown_key` 告警忽略。
 
 | 键 | 默认 | 说明 |
 |---|---|---|
@@ -126,14 +126,14 @@
 
 #### 兼容性（行为变化与退路）—— 升级必读
 
-- **只要 `commands.json` 存在且解析通过**（哪怕四个命令全是默认的 `enabled:false`），任何以 `/` 开头（或以配置的 `@<触发词> ` + 空白开头）的入站**纯文本**都会由中台按**指令意图**处理：
+- **只要 `commands.json` 存在且解析通过**（启动时读一次；改文件需重启中台才生效。哪怕四个命令全是默认的 `enabled:false`），任何以 `/` 开头（或以配置的 `@<触发词> ` + 空白开头）的入站**纯文本**都会由中台按**指令意图**处理：
   - 命中且启用 → 本机执行（`/发` `/状态` `/发图` `/提醒`），**不再投给 bot**；
   - 未启用 / 未知命令名 / 参数解析失败 → `executed_failed(command_disabled|command_parse_failed)` + 回一条用法，**同样不投 bot**；
   - 该 `messageId` **被消耗**（`executing`/`executed`/`executed_failed` 都是消耗终态），服务端重投只会记 `duplicate`。
 - 换句话说：**「有没有这个文件」决定了 `/` 开头文本的语义**。主人想跟 bot 说一句以 `/` 开头的话（贴一个 `/usr/bin/...` 路径、发 `/help`、一段以 `/` 开头的 markdown）会被中台拦下，bot 看不到。
 - **带图片附件的消息例外**：caption 哪怕以 `/` 开头，也**一律走原分发路径**（不解析指令，图不会丢）。
 - 与 A2 的不对称：同样是不认识的 `/xxx`，**A2 放行**（照常进模型，fail-open），**A1 拦截**（回用法，fail-closed）。
-- **退路**：把 `commands.json` 改名/删掉 → 立即恢复旧行为（所有文本照常转发）；或把这些命令 `enabled` 关掉（只关命令，`/` 文本仍会被拦下并回用法——那是「触发前缀 = 命令意图」的固有语义）。
+- **退路**：把 `commands.json` 改名/删掉 → 恢复旧行为（所有文本照常转发）。**注意 `commands.json` 只在中台启动时读一次**，所以改名/删除后要**重启中台**才生效。只想关命令、不想改文件语义的话，把对应 `commands.<n>.enabled` 设为 `false`（同样要重启）：命令不再执行，但 `/` 开头的文本仍会被拦下并回用法——那是「触发前缀 = 命令意图」的固有语义。
 
 ### 1.5 `reminders.json`（提醒表，部署侧文件，不进仓库）
 

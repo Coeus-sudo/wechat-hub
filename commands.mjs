@@ -73,16 +73,13 @@ function normTrigger(raw) {
   return `${word} `;             // 统一成「触发词 + 一个空白」
 }
 
-// 告警 detail：只留短、可读的标识（不进原文/不进长串）
-function safeDetail(v) {
-  return String(v === undefined ? '' : v).replace(/[\x00-\x1f\x7f]/g, '').slice(0, 40);
-}
-
 // ---------------------------------------------------------------- 加载
 // loadCommands(file, onWarn) → { ok, reason, version, triggers, commands, media, acl }
-//   ok:false（读不到/解析失败）→ 调用方把「指令全部按未命中处理」（其余功能不受影响）。
-//   onWarn(reason, detail) 用来落 config_error 日志；本函数自己不写任何东西。
-//   告警 reason 只有 4 种（复审定的收敛口径）：unknown_command / unknown_key / invalid_value / read_failed|parse_failed。
+//   返回值 reason 只有两种（整份配置级别）：read_failed | parse_failed；ok:false 时调用方把
+//   「指令全部按未命中处理」（其余功能不受影响）。
+//   onWarn(reason, detail) 是**逐条告警**出口（调用方落 config_error 日志），本函数自己不写任何东西；
+//   它的 reason 词表与返回值那两种无关，只有三种：unknown_command / unknown_key / invalid_value，
+//   detail 只写键名（不回显配置里的值原文）。
 export function loadCommands(file, onWarn) {
   const warn = typeof onWarn === 'function' ? onWarn : () => {};
   const out = defaultCommandsConfig();
@@ -107,7 +104,7 @@ export function loadCommands(file, onWarn) {
   }
 
   if (j.version !== undefined && Number(j.version) !== COMMANDS_VERSION) {
-    warn('invalid_value', `version=${safeDetail(j.version)}`);
+    warn('invalid_value', 'version');
   }
 
   // triggers：最多 2 项；"/" 固定存在且不可关闭；只有 "@词" 形态可加
@@ -118,9 +115,9 @@ export function loadCommands(file, onWarn) {
       const list = [TRIGGER_SLASH];
       for (const t of j.triggers.slice(0, 4)) {
         const n = normTrigger(t);
-        if (!n) { warn('invalid_value', `triggers:${safeDetail(t)}`); continue; }
+        if (!n) { warn('invalid_value', 'triggers'); continue; }
         if (n === TRIGGER_SLASH) continue;      // "/" 本来就在
-        if (list.length >= 2) { warn('invalid_value', `triggers:${safeDetail(t)}`); continue; }
+        if (list.length >= 2) { warn('invalid_value', 'triggers'); continue; }
         if (!list.includes(n)) list.push(n);
       }
       out.triggers = list;
@@ -128,6 +125,8 @@ export function loadCommands(file, onWarn) {
   }
 
   // commands：代码只认固定命令表；未知命令名一律忽略（不得注入新命令）
+  const CANONICAL_LOWER = new Set(COMMAND_NAMES.map((n) => n.toLowerCase()));
+  const usedAliases = new Set();   // R2：跨命令去重（alias 全局唯一）
   if (j.commands !== undefined && j.commands && typeof j.commands === 'object' && !Array.isArray(j.commands)) {
     for (const name of Object.keys(j.commands)) {
       if (!COMMAND_TABLE[name]) { warn('unknown_command', name); continue; }
@@ -143,14 +142,16 @@ export function loadCommands(file, onWarn) {
       }
       if (src.aliases !== undefined) {
         if (Array.isArray(src.aliases)) {
-          const canonicalLower = new Set(COMMAND_NAMES.map((n) => n.toLowerCase()));
+          // L-d + R2：别名不能撞 canonical 命令名，也不能与**其它命令已占用**的别名重复
+          //（跨命令收集；命令按 COMMAND_NAMES 顺序处理，先到先得）。冲突的告警丢弃该条。
           dst.aliases = src.aliases
             .filter((a) => typeof a === 'string' && a.trim())
             .map((a) => a.trim())
             .filter((a) => {
-              // L-d：别名撞 canonical 命令名（如把「状态」写成「发」的别名）会造成路由劫持 → 告警丢弃
-              if (!canonicalLower.has(a.toLowerCase())) return true;
-              warn('invalid_value', `${name}.aliases:${safeDetail(a)}`);
+              const low = a.toLowerCase();
+              const clash = CANONICAL_LOWER.has(low) || usedAliases.has(low);
+              if (!clash) { usedAliases.add(low); return true; }
+              warn('invalid_value', `${name}.aliases`);
               return false;
             })
             .slice(0, 8);
@@ -158,7 +159,7 @@ export function loadCommands(file, onWarn) {
       }
       if (src.level !== undefined) {
         if (VALID_LEVELS.has(src.level)) dst.level = src.level;
-        else warn('invalid_value', `${name}.level=${safeDetail(src.level)}`);
+        else warn('invalid_value', `${name}.level`);
       }
       if (src.maxChars !== undefined) {
         const n = Number(src.maxChars);
@@ -176,13 +177,18 @@ export function loadCommands(file, onWarn) {
       if (!['allowDirs', 'maxBytes', 'allowedExt'].includes(k)) { warn('unknown_key', `media.${k}`); continue; }
     }
     if (Array.isArray(j.media.allowDirs) && j.media.allowDirs.every((d) => typeof d === 'string')) {
-      // L-b：只认绝对路径。相对路径会按进程 cwd 解析（等于绕过白名单语义），一律告警丢弃该条。
+      // 白名单条目逐条校验（告警 detail 只给键名，不回显畸形值原文）：
+      //   R1：UNC / 双斜杠 / 设备前缀（^[\\/]{2}，含 //host/share、\\\\?\\、\\\\.\\）→ 拒
+      //       （与 media.mjs 对「文件路径」的 M1 校验对称；否则白名单本身就能指到远端）
+      //   R3：含 `..` 段的条目 → 拒（词法层，realpath 之前）
+      //   L-b：非绝对路径（相对路径会按进程 cwd 解析）→ 拒
       media.allowDirs = j.media.allowDirs
         .map((d) => String(d).trim())
         .filter((d) => {
           if (!d) return false;
-          if (path.isAbsolute(d)) return true;
-          warn('invalid_value', `media.allowDirs:${safeDetail(d)}`);
+          const bad = /^[\\/]{2}/.test(d) || d.split(/[\\/]+/).includes('..') || !path.isAbsolute(d);
+          if (!bad) return true;
+          warn('invalid_value', 'media.allowDirs');
           return false;
         })
         .slice(0, 16);

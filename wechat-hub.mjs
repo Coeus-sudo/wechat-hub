@@ -160,7 +160,9 @@ const CFG = {
   },
 };
 // 只能出现在 commands.json.media 的 4 个策略键（复审 C2）
-const MEDIA_POLICY_KEYS = ['allowDirs', 'maxBytes', 'allowedExt', 'maxItemsPerMessage'];
+const MEDIA_POLICY_KEYS = ['allowDirs', 'maxBytes', 'allowedExt'];
+// hub.json.media 里允许出现的运行参数键（其余一律按 unknown_key 告警，与 commands.json 的未知键口径一致）
+const MEDIA_RUNTIME_KEYS = ['dir', 'timeoutMs', 'inboundMaxBytes', 'retainDays', 'retainMaxBytes', 'minSendIntervalMs', 'quotaPerHour'];
 
 // ---------------------------------------------------------------- CLI args
 const ARGV = process.argv.slice(2);
@@ -270,14 +272,20 @@ function loadConfig() {
     if (k === 'rateLimits' && j[k] && typeof j[k] === 'object') {
       CFG.rateLimits = { ...CFG.rateLimits, ...j[k] };
     } else if (k === 'media' && j[k] && typeof j[k] === 'object') {
-      // 复审 C2：媒体策略 4 键**单源**在 commands.json.media（冻结 §1.4）。hub.json.media 只放运行参数
+      // 复审 C2：媒体策略 3 键**单源**在 commands.json.media（冻结 §1.4）。hub.json.media 只放运行参数
       // （dir/timeoutMs/inboundMaxBytes/retainDays/retainMaxBytes/minSendIntervalMs/quotaPerHour）。
-      // 在 hub.json.media 里写了策略键 → 告警并忽略（fail-closed：allowDirs 不会因此变宽）。
+      //   写策略键 → unknown_key_media_policy_moved + 忽略（fail-closed：allowDirs 不会因此变宽）；
+      //   写别的未知子键（比如已删除的 maxItemsPerMessage）→ unknown_key + 忽略（与 commands.json 同口径）。
       const raw = { ...j[k] };
-      for (const moved of MEDIA_POLICY_KEYS) {
-        if (!(moved in raw)) continue;
-        warnings.push({ event: 'config_error', id: null, reason: 'unknown_key_media_policy_moved', key: moved, source: 'hub.json.media' });
-        delete raw[moved];
+      for (const sub of Object.keys(raw)) {
+        if (MEDIA_RUNTIME_KEYS.includes(sub)) continue;
+        const moved = MEDIA_POLICY_KEYS.includes(sub);
+        warnings.push({
+          event: 'config_error', id: null,
+          reason: moved ? 'unknown_key_media_policy_moved' : 'unknown_key',
+          key: `media.${sub}`, source: 'hub.json.media',
+        });
+        delete raw[sub];
       }
       CFG.media = { ...CFG.media, ...raw };
     } else if (k === 'inbound' && j[k] && typeof j[k] === 'object') {

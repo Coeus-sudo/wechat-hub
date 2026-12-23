@@ -140,7 +140,7 @@ watchdog.mjs （每 30s 一轮，独立于 Orca）
 ```
 
 > **兼容性**：只要 `commands.json` 存在且可解析，`/` 开头的**纯文本**就不再进 bot（未启用/未知命令也拦下并回用法，
-> id 被消耗）；想恢复旧行为就把 `commands.json` 改名/删掉。带图片的 caption 例外，一律走原分发路径。
+> id 被消耗）；想恢复旧行为就把 `commands.json` 改名/删掉（**只在启动时读一次，改完要重启中台**）。带图片的 caption 例外，一律走原分发路径。
 > 详见 `docs/configuration.md` §1.4「兼容性」。
 
 - **不进 `dispatchToBot`**：不 spawn `orca orchestration send`、不投会话、不调模型 = **0 token**；也没有 20 秒兜底回执（`scheduleAck` 只在分发成功分支被调）。

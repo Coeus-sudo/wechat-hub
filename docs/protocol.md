@@ -292,7 +292,7 @@ received(带 command/commandId) ──> executing ──> executed          （�
 ```
 
 - **不经过 `dispatchToBot`**：不 spawn `orca orchestration send`、不投会话、0 token；`scheduleAck` 对指令永不触发（它只在分发成功分支被调），所以指令消息**不会有 20 秒兜底回执**。
-- **兼容性（重要）**：`commands.json` 存在且可解析时，`/` 或 `@<触发词> ` 开头的入站**纯文本**一律按指令意图处理（未启用/未知命令/解析失败也落 `executed_failed` + 回用法），**不再投给 bot**，且该 `messageId` 被消耗（重投只记 `duplicate`）；**带图片附件的 caption 例外**，一律走原分发路径。退路 = 改名/删除 `commands.json`。详见 `docs/configuration.md` §1.4「兼容性」。
+- **兼容性（重要）**：`commands.json` 存在且可解析时，`/` 或 `@<触发词> ` 开头的入站**纯文本**一律按指令意图处理（未启用/未知命令/解析失败也落 `executed_failed` + 回用法），**不再投给 bot**，且该 `messageId` 被消耗（重投只记 `duplicate`）；**带图片附件的 caption 例外**，一律走原分发路径。退路 = 改名/删除 `commands.json`（它只在**中台启动时读一次**，改完需重启中台才生效）。详见 `docs/configuration.md` §1.4「兼容性」。
 - `received` 行带 `command`（canonical 名）与 `commandId`（`cmd:<messageId>`，仅日志/恢复用）；幂等仍以 `messageId` 进 `seen`。
 - 回复统一走 outbox：`origin:"gateway"` + `ref:"inbound:<mid>"` + `type:"reply"`，`level` 取命令表（`发` P1 / `发图` P1 / `提醒`、`状态`、用法与忙提示 P2）。`/发` 的正文就是回复本身；`/发图` 入的是一条带 `media` 的回复行（走 §1.5 媒体链路）。
 - `executed_failed.reason`：`command_disabled`（未启用）| `command_parse_failed`（未知命令名 / 缺参数 / 超长 / 提醒时间解析失败）| `command_busy`（`acl.denyWhenBusy` 生效时）| `/发图` 的 `media_*`（白名单/超限/坏扩展名/不存在）| `command_failed`（落盘失败）| `command_exception`。

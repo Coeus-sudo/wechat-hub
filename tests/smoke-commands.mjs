@@ -127,11 +127,16 @@ try {
         version: 1,
         triggers: ['/', '@owner'],
         commands: {
-          发: { enabled: true, aliases: ['send'] },
+          发: { enabled: true, aliases: ['send', 'status'] },
           状态: { enabled: true, level: 'P9', aliases: ['status', '发'] },
           foo: { enabled: true },
         },
-        media: { allowDirs: [tmp, 'relative-dir'], maxBytes: 2048, allowedExt: ['jpg'], maxItemsPerMessage: 2 },
+        media: {
+          allowDirs: [tmp, 'relative-dir', '//host/share', '\\\\host\\share', `${tmp}/../escape`],
+          maxBytes: 2048,
+          allowedExt: ['jpg'],
+          maxItemsPerMessage: 2,
+        },
         acl: { denyWhenBusy: false },
         extraKey: 1,
       }, null, 2) + '\n');
@@ -144,19 +149,26 @@ try {
       check(conf.commands['状态'].level === 'P2', 'loadCommands: invalid level falls back to the table default', conf.commands['状态'].level);
       check(conf.media && conf.media.allowedExt[0] === '.jpg' && conf.media.maxBytes === 2048,
         'loadCommands: media policy keys normalised', JSON.stringify(conf.media));
-      // L-b：相对路径条目告警丢弃（只认绝对路径）
+      // L-b + R1 + R3：相对路径 / UNC / 双斜杠 / 含 .. 的条目全部告警丢弃，只留合法绝对路径
       check(JSON.stringify(conf.media.allowDirs) === JSON.stringify([tmp])
-        && warns.some((w) => w.startsWith('invalid_value:media.allowDirs:relative-dir')),
-        'loadCommands: a relative allowDirs entry is warned and dropped', JSON.stringify(conf.media.allowDirs));
+        && warns.filter((w) => w === 'invalid_value:media.allowDirs').length === 4,
+        'loadCommands: relative / UNC / ../ allowDirs entries are warned and dropped',
+        JSON.stringify({ allowDirs: conf.media.allowDirs, warns: warns.filter((w) => w.startsWith('invalid_value:media')) }));
+      // R4：告警 detail 只有键名，不回显配置里的值原文
+      check(warns.every((w) => !w.includes('relative-dir') && !w.includes('host')),
+        'loadCommands: warning details never echo the configured value', JSON.stringify(warns));
       // L-a：maxItemsPerMessage 不再是配置键
       check(conf.media.maxItemsPerMessage === undefined
         && warns.some((w) => w.startsWith('unknown_key:media.maxItemsPerMessage')),
         'loadCommands: maxItemsPerMessage is no longer a config key (MVP is always 1)', JSON.stringify(warns));
-      // L-d：alias 撞 canonical 命令名 → 告警丢弃
-      check(JSON.stringify(conf.commands['状态'].aliases) === JSON.stringify(['status'])
-        && warns.some((w) => w.startsWith('invalid_value:状态.aliases:发')),
-        'loadCommands: an alias that collides with a canonical command name is warned and dropped',
-        JSON.stringify(conf.commands['状态'].aliases));
+      // L-d + R2：alias 撞 canonical 命令名、或撞**其它命令已占用**的 alias → 告警丢弃
+      //   发 先处理：aliases ['send','status'] → 'status' 是「状态」的？不是 canonical，先占住
+      //   状态 后处理：['status','发'] → 'status' 已被「发」占用（R2）、'发' 撞 canonical（L-d）→ 都被丢弃
+      check(JSON.stringify(conf.commands['状态'].aliases) === JSON.stringify([])
+        && JSON.stringify(conf.commands['发'].aliases) === JSON.stringify(['send', 'status'])
+        && warns.filter((w) => w === 'invalid_value:状态.aliases').length === 2,
+        'loadCommands: aliases colliding with a canonical name or another command are dropped',
+        JSON.stringify({ 发: conf.commands['发'].aliases, 状态: conf.commands['状态'].aliases }));
       check(conf.acl.denyWhenBusy === false, 'loadCommands: acl.denyWhenBusy honoured');
 
       const ok = parseCommand('/发 你好世界', conf);
@@ -399,7 +411,10 @@ try {
     const okFile = ctx.mkMediaFile('legacy-policy.jpg', 64);
     // 升级前的旧写法：策略键挂在 hub.json.media 里
     patchConfig(ctx, {
-      media: { ...ctx.cfg.media, allowDirs: [sendDir], maxBytes: 1048576, quotaPerHour: 0, minSendIntervalMs: 0 },
+      media: {
+        ...ctx.cfg.media, allowDirs: [sendDir], maxBytes: 1048576, maxItemsPerMessage: 3,
+        quotaPerHour: 0, minSendIntervalMs: 0,
+      },
     });
     fastThrottle(ctx);
     ctx.writeCommands(cmdFile()); // commands.json 没有 media 块 → allowDirs 为空
@@ -415,9 +430,12 @@ try {
       'C2: hub.json.media.allowDirs is ignored (fail-closed) — /发图 is refused',
       `${inboxActions(ctx, mid).join('>')} / ${failedReason(ctx, mid)}`);
     const moved = logEvents(ctx, 'config_error').filter((e) => e.reason === 'unknown_key_media_policy_moved');
-    check(moved.length >= 1 && moved.some((e) => e.key === 'allowDirs'),
+    check(moved.length >= 1 && moved.some((e) => e.key === 'media.allowDirs'),
       'C2: a policy key in hub.json.media raises unknown_key_media_policy_moved',
       JSON.stringify(moved));
+    const unknownSub = logEvents(ctx, 'config_error').filter((e) => e.reason === 'unknown_key' && e.key === 'media.maxItemsPerMessage');
+    check(unknownSub.length === 1,
+      'hub.json.media: a removed/unknown sub key (maxItemsPerMessage) raises unknown_key', JSON.stringify(unknownSub));
     check(mediaRowsFor(ctx, mid).length === 0, 'C2: an ignored hub.json policy never produces a media row');
     check(!fs.existsSync(path.join(ctx.files.stub, 'sendmedia-log.jsonl')),
       'C2: an ignored hub.json policy never calls sendMedia');

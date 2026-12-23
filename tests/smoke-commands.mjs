@@ -128,10 +128,10 @@ try {
         triggers: ['/', '@owner'],
         commands: {
           发: { enabled: true, aliases: ['send'] },
-          状态: { enabled: true, level: 'P9' },
+          状态: { enabled: true, level: 'P9', aliases: ['status', '发'] },
           foo: { enabled: true },
         },
-        media: { allowDirs: [tmp], maxBytes: 2048, allowedExt: ['jpg'], maxItemsPerMessage: 2 },
+        media: { allowDirs: [tmp, 'relative-dir'], maxBytes: 2048, allowedExt: ['jpg'], maxItemsPerMessage: 2 },
         acl: { denyWhenBusy: false },
         extraKey: 1,
       }, null, 2) + '\n');
@@ -142,8 +142,21 @@ try {
         'loadCommands: unknown command / unknown key are reported as warnings', JSON.stringify(warns));
       check(conf.triggers[1] === '@owner ', 'loadCommands: "@owner" is normalised to "@owner "', JSON.stringify(conf.triggers));
       check(conf.commands['状态'].level === 'P2', 'loadCommands: invalid level falls back to the table default', conf.commands['状态'].level);
-      check(conf.media && conf.media.allowedExt[0] === '.jpg' && conf.media.maxItemsPerMessage === 2,
+      check(conf.media && conf.media.allowedExt[0] === '.jpg' && conf.media.maxBytes === 2048,
         'loadCommands: media policy keys normalised', JSON.stringify(conf.media));
+      // L-b：相对路径条目告警丢弃（只认绝对路径）
+      check(JSON.stringify(conf.media.allowDirs) === JSON.stringify([tmp])
+        && warns.some((w) => w.startsWith('invalid_value:media.allowDirs:relative-dir')),
+        'loadCommands: a relative allowDirs entry is warned and dropped', JSON.stringify(conf.media.allowDirs));
+      // L-a：maxItemsPerMessage 不再是配置键
+      check(conf.media.maxItemsPerMessage === undefined
+        && warns.some((w) => w.startsWith('unknown_key:media.maxItemsPerMessage')),
+        'loadCommands: maxItemsPerMessage is no longer a config key (MVP is always 1)', JSON.stringify(warns));
+      // L-d：alias 撞 canonical 命令名 → 告警丢弃
+      check(JSON.stringify(conf.commands['状态'].aliases) === JSON.stringify(['status'])
+        && warns.some((w) => w.startsWith('invalid_value:状态.aliases:发')),
+        'loadCommands: an alias that collides with a canonical command name is warned and dropped',
+        JSON.stringify(conf.commands['状态'].aliases));
       check(conf.acl.denyWhenBusy === false, 'loadCommands: acl.denyWhenBusy honoured');
 
       const ok = parseCommand('/发 你好世界', conf);

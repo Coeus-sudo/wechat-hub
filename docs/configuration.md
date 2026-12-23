@@ -81,7 +81,8 @@
 媒体一共 11 个键，分两处、**单一来源**：
 
 - **本节 7 个运行参数**写在 `hub.json.media`；
-- **4 个策略键**（`allowDirs` / `maxBytes` / `allowedExt` / `maxItemsPerMessage`）**只能**写在 `commands.json.media`（见 §1.4）。
+- **3 个策略键**（`allowDirs` / `maxBytes` / `allowedExt`）**只能**写在 `commands.json.media`（见 §1.4）。
+  单条消息**固定只发 1 项媒体**，没有可配置的条数上限。
 
 在 `hub.json.media` 里写那 4 个键会被告警（`config_error reason=unknown_key_media_policy_moved`）并**忽略**——
 升级前把它们放在 `hub.json.media` 的部署，请搬到 `commands.json.media`。
@@ -114,10 +115,10 @@
 | `commands.<n>.aliases` | `[]` | 别名（不区分大小写，最多 8 个） |
 | `commands.<n>.level` | 表内默认（发 P1 / 状态 P2 / 发图 P1 / 提醒 P1） | `P0`/`P1`/`P2`，决定回复/提醒的优先级 |
 | `commands.<n>.maxChars` | `20000`（发图 512） | 参数长度上限，超过按解析失败处理（夹到 `20000`） |
-| `media.allowDirs` | `[]` | **出站发送白名单**（realpath 前缀匹配）；空 = 媒体发送关闭（fail-closed） |
+| `media.allowDirs` | `[]` | **出站发送白名单**（realpath 前缀匹配）；空 = 媒体发送关闭（fail-closed）。**只认绝对路径**：相对路径会按进程 cwd 解析（等于绕过白名单语义），加载时告警并丢弃该条 |
 | `media.maxBytes` | `10485760` | 出站单图上限 |
 | `media.allowedExt` | `.jpg .jpeg .png .gif .webp .bmp` | **入站与出站共用的扩展名白名单**：既决定能发什么，也决定收到的图片能落盘什么（不在列表里的入站图片 → `download_failed(media_bad_ext)`，文件被删） |
-| `media.maxItemsPerMessage` | `1` | 单条消息最多几项媒体；**可配，默认 1**（MVP 只发单图：超过上限即 `given_up(media_too_many)`） |
+| `media`（单条条数） | 固定 `1` | **不是配置项**：MVP 只发单图，`media` 数组长度 > 1 一律整行 `given_up(media_too_many)`（不会静默只发第一张） |
 | `acl.denyWhenBusy` | `true` | 写类命令（`发`/`发图`/`提醒`）在「进程将停（STOPPING）」或「**队列将满**」时拒执行并回「忙，稍后再试」；只读 `/状态` 不受限。「队列将满」= `pendingDispatch + 本批次已接受数 >= inbound.dispatch.maxPendingDispatch`（单看 `pendingDispatch >= 上限` 在背压停 poll 的前提下不可达，这里把真实判据写清楚） |
 
 未知顶层键 / 未知命令名 / 类型或取值不对 → **只告警并忽略该键**（`unknown_key` / `unknown_command` / `invalid_value`），不导致启动失败。
@@ -136,7 +137,7 @@
 
 ### 1.5 `reminders.json`（提醒表，部署侧文件，不进仓库）
 
-默认路径 `hub.json.remindersPath`（`<repo>/reminders.json`，已在 `.gitignore` 里）。整文件原子写（tmp + rename），单写者只有中台。
+默认路径 `hub.json.remindersPath`（`<repo>/reminders.json`，已在 `.gitignore` 里）。整文件原子写（临时名随机 + `O_EXCL` 独占创建 → rename，复用中台的 `atomicWriteJson`），单写者只有中台。
 
 ```json
 {
@@ -352,7 +353,7 @@ powershell -ExecutionPolicy Bypass -File hub-supervisor.ps1 [-DryRun]
 | `trigger` | `WECHAT_HUB_EXT_TRIGGER` | string | 可选触发词（`@x`），默认空 = 只认 `/`；整词 + 空白，大小写不敏感 |
 | `botDirs` | `WECHAT_HUB_EXT_BOT_DIRS` | string | **必填**。bot 主目录白名单，**多个目录用 `;` 分隔的单个字符串**（不是 JSON 数组）；为空 = 扩展不生效 |
 | `sendPs1` | `WECHAT_HUB_EXT_SEND_PS1` | string | `wechat-send.ps1` 绝对路径；默认扩展同目录的 `wechat-send.ps1` |
-| `pauseFile` | `WECHAT_HUB_EXT_PAUSE_FILE` | string | 暂停文件路径（存在即全部 `continue`）；也可来自配置文件，用于秒级停用 |
+| `pauseFile` | `WECHAT_HUB_EXT_PAUSE_FILE` | string | 暂停文件路径（存在即全部 `continue`）；也可来自配置文件，用于秒级停用。**必须写绝对路径**（扩展不做 `~` 展开，写成 `~/...` 会静默失效） |
 | `sendCmd` | `WECHAT_HUB_EXT_SEND_CMD` | string | 仅自测/特殊部署：覆盖解释器 |
 | `maxText` | `WECHAT_HUB_EXT_MAX_TEXT` | number 或数字字符串 | 正文最大字符数，默认 `4000`，夹到 `20000` |
 | `timeoutMs` | `WECHAT_HUB_EXT_TIMEOUT_MS` | number 或数字字符串 | 发送脚本超时（毫秒），默认 `15000`，范围 `1000`–`120000` |
@@ -361,7 +362,7 @@ powershell -ExecutionPolicy Bypass -File hub-supervisor.ps1 [-DryRun]
 {
   "botDirs": "<bot-cwd>;<bot-cwd2>",
   "sendPs1": "<repo>/wechat-send.ps1",
-  "pauseFile": "~/.pi/agent/extensions/wechat-commands.pause",
+  "pauseFile": "<扩展目录绝对路径>/wechat-commands.pause",
   "trigger": "@<trigger>",
   "maxText": 4000,
   "timeoutMs": 15000

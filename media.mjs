@@ -50,6 +50,10 @@ export function validateSendPath(filePath, allowDirs, maxBytes, allowedExt) {
   const fail = (reason) => ({ ok: false, reason });
   const raw = typeof filePath === 'string' ? filePath.trim() : '';
   if (!raw) return fail('media_not_found');
+  // 防御纵深 0（安全 M1）：UNC / 设备路径（以两个反斜杠或两个斜杠开头的 \\host\share、//host/share 等）一律拒。
+  // 不拦的话 fs.realpathSync 会先发起一次同步 SMB 连接（NTLM 外带 + 阻塞入站环），所以必须在任何 fs 调用之前挡掉。
+  // 代价：Windows 长路径前缀（\\?\ 开头）也不支持——白名单目录用普通绝对路径即可。
+  if (/^[\\/]{2}/.test(raw)) return fail('media_not_allowed');
   // 防御纵深 1：词法层先拒 `..` 段（realpath 之前的静态检查）
   if (raw.split(/[\\/]+/).some((seg) => seg === '..')) return fail('media_not_allowed');
   // 防御纵深 2：必须是绝对路径（相对路径会按进程 cwd 解析，等于绕过白名单语义）

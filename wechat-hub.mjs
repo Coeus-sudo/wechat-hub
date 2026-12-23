@@ -153,10 +153,10 @@ const CFG = {
     minSendIntervalMs: 60000,
     quotaPerHour: 6,
     // * 策略键：内置默认值，只能在 commands.json.media 覆盖（allowDirs 默认空 = 媒体发送 fail-closed）
+    //   单条媒体数固定 1（mediaMaxItems 是常量），没有 maxItemsPerMessage 配置键
     allowDirs: [],
     maxBytes: 10485760,
     allowedExt: ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp'],
-    maxItemsPerMessage: 1,
   },
 };
 // 只能出现在 commands.json.media 的 4 个策略键（复审 C2）
@@ -366,20 +366,36 @@ let STATE = { handle: '', pid: process.pid, startedAt: isoLocal(), heartbeatAt: 
 // P1：原子写 JSON（从 writeState 抽出，契约 §3.2）。tmp+rename（3 次重试 50ms）+ 直写降级。
 function atomicWriteJson(file, obj, failReason) {
   const body = JSON.stringify(obj);
-  const tmp = `${file}.tmp-${process.pid}`;
+  // 安全 L-c：临时名**随机** + `wx`（O_EXCL）独占创建，撞名就换一个名字（与媒体/正文临时文件同策略）。
+  // 旧写法 `<file>.tmp-<pid>` 可预测：本机其它进程可以预先占位（或放一个指向别处的符号链接）把写入引走。
+  let tmp = '';
+  let fd = null;
   try {
-    fs.writeFileSync(tmp, body, 'utf8');
+    for (let i = 0; i < 5 && fd === null; i += 1) {
+      tmp = `${file}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+      try {
+        fd = fs.openSync(tmp, 'wx', 0o600);
+      } catch (e) {
+        if (e && e.code === 'EEXIST') continue;
+        throw e;
+      }
+    }
+    if (fd === null) throw new Error('tmp_create_failed');
+    fs.writeSync(fd, body);
+    fs.closeSync(fd);
+    fd = null;
     for (let i = 0; i < 3; i += 1) {
-      try { fs.renameSync(tmp, file); return true; } catch {
+      try { fs.renameSync(tmp, file); tmp = ''; return true; } catch {
         if (i === 2) break;
         sleepSync(50);
       }
     }
   } catch { /* fallthrough */ }
+  if (fd !== null) { try { fs.closeSync(fd); } catch { /* ignore */ } }
   logEvent({ event: 'config_error', id: null, reason: failReason || 'state_write_rename_failed', fallback: 'direct_overwrite' });
   let ok = false;
   try { fs.writeFileSync(file, body, 'utf8'); ok = true; } catch { ok = false; }
-  try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+  if (tmp) { try { fs.unlinkSync(tmp); } catch { /* ignore */ } }
   return ok;
 }
 function writeState() {
@@ -419,10 +435,11 @@ function normalizeLevel(raw, replay) {
   return 'P2';
 }
 // WP1（§1.2）：首行 media 只做「数组 + 截断 + 白名单字段清洗」，不解析任何线上形状。
-// 截断条数取 media.maxItemsPerMessage；原始条数另记在 msg.mediaCount 上（media_too_many 判定需要它）。
+// 截断条数固定 1（L-a）；原始条数另记在 msg.mediaCount 上（> 1 即 media_too_many，整行拒发）。
 function mediaMaxItems() {
-  const n = Number(CFG.media && CFG.media.maxItemsPerMessage);
-  return (Number.isFinite(n) && n >= 1) ? Math.floor(n) : 1;
+  // L-a：MVP 硬规则——单条消息只发 1 项媒体。`media.length > 1` 一律整行 media_too_many
+  //（不再允许靠配置放宽后只发第一张却标 delivered）。
+  return 1;
 }
 function sanitizeMedia(raw) {
   if (!Array.isArray(raw)) return [];
@@ -468,7 +485,7 @@ function newMsg(line, replay) {
     origin: typeof line.origin === 'string' ? line.origin : '',
     // ref 同样只存首发行（状态行不重复 ref）；供 applyLine 把 rejected/deduped 写回 refState
     ref: typeof line.ref === 'string' ? line.ref : '',
-    // WP1（§1.2）：出站媒体。media 为清洗后的数组（≤ maxItemsPerMessage），
+    // WP1（§1.2）：出站媒体。media 为清洗后的数组（≤ 1 项，见 L-a），
     // mediaCount 为原始条数（> 上限即 media_too_many），mediaContextToken 发送时才填。
     media: sanitizeMedia(line.media),
     mediaCount: Array.isArray(line.media) ? line.media.length : 0,
@@ -1788,7 +1805,7 @@ function applyCommandsConfig() {
   });
   COMMANDS = res;
   if (res.ok && res.media) {
-    for (const k of ['allowDirs', 'maxBytes', 'allowedExt', 'maxItemsPerMessage']) {
+    for (const k of ['allowDirs', 'maxBytes', 'allowedExt']) {
       if (res.media[k] !== undefined) CFG.media[k] = res.media[k];
     }
   }

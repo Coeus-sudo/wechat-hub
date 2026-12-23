@@ -5,6 +5,7 @@
 // 不能注入新命令。本模块不 spawn、不写 outbox、不写任何数据文件（副作用全部由调用方注入）。
 // 契约见 docs/configuration.md §6 与 docs/protocol.md §3.10。
 import fs from 'node:fs';
+import path from 'node:path';
 
 export const COMMANDS_VERSION = 1;
 export const TRIGGER_SLASH = '/';
@@ -142,9 +143,16 @@ export function loadCommands(file, onWarn) {
       }
       if (src.aliases !== undefined) {
         if (Array.isArray(src.aliases)) {
+          const canonicalLower = new Set(COMMAND_NAMES.map((n) => n.toLowerCase()));
           dst.aliases = src.aliases
             .filter((a) => typeof a === 'string' && a.trim())
             .map((a) => a.trim())
+            .filter((a) => {
+              // L-d：别名撞 canonical 命令名（如把「状态」写成「发」的别名）会造成路由劫持 → 告警丢弃
+              if (!canonicalLower.has(a.toLowerCase())) return true;
+              warn('invalid_value', `${name}.aliases:${safeDetail(a)}`);
+              return false;
+            })
             .slice(0, 8);
         } else warn('invalid_value', `${name}.aliases`);
       }
@@ -164,10 +172,20 @@ export function loadCommands(file, onWarn) {
   if (j.media !== undefined && j.media && typeof j.media === 'object' && !Array.isArray(j.media)) {
     const media = {};
     for (const k of Object.keys(j.media)) {
-      if (!['allowDirs', 'maxBytes', 'allowedExt', 'maxItemsPerMessage'].includes(k)) { warn('unknown_key', `media.${k}`); continue; }
+      // L-a：MVP 硬规则「单条只发 1 项媒体」，maxItemsPerMessage 不再是配置键（写了就按未知键告警忽略）
+      if (!['allowDirs', 'maxBytes', 'allowedExt'].includes(k)) { warn('unknown_key', `media.${k}`); continue; }
     }
     if (Array.isArray(j.media.allowDirs) && j.media.allowDirs.every((d) => typeof d === 'string')) {
-      media.allowDirs = j.media.allowDirs.map((d) => d.trim()).filter(Boolean).slice(0, 16);
+      // L-b：只认绝对路径。相对路径会按进程 cwd 解析（等于绕过白名单语义），一律告警丢弃该条。
+      media.allowDirs = j.media.allowDirs
+        .map((d) => String(d).trim())
+        .filter((d) => {
+          if (!d) return false;
+          if (path.isAbsolute(d)) return true;
+          warn('invalid_value', `media.allowDirs:${safeDetail(d)}`);
+          return false;
+        })
+        .slice(0, 16);
     } else if (j.media.allowDirs !== undefined) warn('invalid_value', 'media.allowDirs');
     if (j.media.maxBytes !== undefined) {
       const n = Number(j.media.maxBytes);
@@ -180,11 +198,6 @@ export function loadCommands(file, onWarn) {
         .filter((e) => e.length > 1)
         .slice(0, 16);
     } else if (j.media.allowedExt !== undefined) warn('invalid_value', 'media.allowedExt');
-    if (j.media.maxItemsPerMessage !== undefined) {
-      const n = Number(j.media.maxItemsPerMessage);
-      if (Number.isFinite(n) && n >= 1) media.maxItemsPerMessage = Math.floor(n);
-      else warn('invalid_value', 'media.maxItemsPerMessage');
-    }
     out.media = Object.keys(media).length ? media : null;
   }
 

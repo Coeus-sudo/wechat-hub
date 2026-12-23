@@ -10,8 +10,7 @@
   "media": {
     "allowDirs": ["C:/path/to/wechat-hub/media-send"],
     "maxBytes": 10485760,
-    "allowedExt": [".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"],
-    "maxItemsPerMessage": 1
+    "allowedExt": [".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"]
   },
   "acl": {
     "denyWhenBusy": true

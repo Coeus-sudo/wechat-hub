@@ -65,7 +65,7 @@
   - `hub-log.jsonl`：只记 `mediaName`（basename）/`mediaBytes`/`mediaKind`/`mime`，**绝不记绝对路径**。
   - 分派正文临时文件（`body-<messageId>.txt`）：**唯一**允许出现图片绝对路径的地方（bot 要用 `read` 工具读），发完即删、启动时清扫。
 - **保留与清理**：`media.retainDays`（默认 7 天，按 mtime）与 `media.retainMaxBytes`（默认 512MB，从最旧开始删）；只动 `inbound/` 下的普通文件（不跟符号链接、不递归）。想更快清掉就把 retention 调小，或直接把整个目录删掉（中台会重建）。
-- **出站白名单**：`media.allowDirs`（realpath 白名单）+ `media.maxBytes` + `media.allowedExt` + `media.maxItemsPerMessage`；`allowDirs` 为空 = 媒体发送关闭。
+- **出站白名单**：`media.allowDirs`（realpath 白名单，只认绝对路径）+ `media.maxBytes` + `media.allowedExt`，单条固定 1 项媒体；`allowDirs` 为空 = 媒体发送关闭。
 - **不支持的类型**：语音/文件/视频（MVP）**不下载、不落盘**，直接 `dropped(media_only_unsupported)` + P2 提示。
 - **适配器降级**：没导出 `downloadMedia`/`sendMedia` 时只降级（`media_unsupported`），不会崩、不会变相把文件交给第三方模块。
 - **已知限制**：图片不加密、扫不了恶意内容；bot 能读到整张图。引图风险由使用者自己的目录白名单与 retention 控制。
@@ -108,7 +108,9 @@
 **`/发图` 的风险边界（A1）**
 
 - `/发图` 能读**白名单目录内**的任意图片并发到主人自己的微信（个人号自聊）。这等于「把本机某个目录的图片外泄到微信服务器」——只把确实想发出去的目录写进 `media.allowDirs`，不要写家目录、项目根或含凭据的目录。
-- 校验是 **realpath 前缀匹配**：`..`、符号链接/junction 逃逸都会被拒（`media_not_allowed`），但**不能**阻止你主动把敏感图片放进白名单目录。
+- 校验是 **realpath 前缀匹配**：`..`、符号链接/junction 逃逸、UNC/设备路径都会被拒（`media_not_allowed`），但**不能**阻止你主动把敏感图片放进白名单目录。
+- **存在性 oracle（如实说明）**：`/发图 <任意绝对路径>` 会先 realpath/stat，失败 reason 不同（`media_not_found` / `media_not_allowed` / `media_bad_ext` / `media_too_large`），所以**主人自己**可以用它探测任意路径是否存在、是否在白名单内、大小与扩展名是否合规；**文件内容读取仍只限白名单目录**。只有 A1 硬认证的主人能触发这件事。
+- **硬链接绕不过（已知限制）**：realpath 白名单对硬链接无效——把白名单外的文件硬链到白名单目录内，realpath 看到的是「白名单内的那个路径」。威胁前提是攻击者已经能在**同一用户权限**下写白名单目录（那时它本就能读那个文件），所以由「目录只对运行用户可写」兜底，而不是由 realpath 兜底。
 - 入站图片落盘目录（`<media.dir>/inbound`）必须只对运行用户可读（见 §3.1）；`inbox.jsonl` / 日志只记 `{kind,count}` 与 basename + bytes。
 
 ## 6. 看门狗与守护的权限
@@ -128,6 +130,11 @@
 - PowerShell 脚本仅面向 Windows PowerShell 5.1。
 - 指令与提醒都是「纯字符串前缀 + 确定时间解析」，不支持自然语言时间、不支持二次确认；`/发图` 的信任边界完全取决于 `media.allowDirs` 的配置。
 - A2 pi 扩展不是认证边界（见 §5.1）；`event.source` 无法区分人/agent。
+- **A2 的 `botDirs` 白名单是词法比较**（`path.resolve` + 小写），不做 realpath：符号链接/大小写花样理论上可让它以为 cwd 在白名单内。A2 本来就不构成认证边界（最坏情况 = 一条 `/发` 直达消息被处理），风险在此接受。
+- **Windows 上 `0o600` 只是尽力而为**：A2 正文临时文件与原子写临时文件设置的权限位依赖 `%TEMP%`（及数据目录）本身的 per-user ACL；多用户机器上如果 `%TEMP%` 权限被放宽，其它用户仍可读。请保证用户临时目录归运行用户所有。
+- **入站下载的大小上限是「落盘之后」校验的**：`media.inboundMaxBytes` 在 `downloadMedia` 写完文件后才比大小（超限删除）。峰值内存/磁盘占用取决于适配器实现（约定它自己流式限制）；恶意大文件的最坏情况是短暂占盘。
+- **/发图 的存在性探测**：见 §5.1「存在性 oracle」（仅主人自己可触发，内容读取仍限白名单）。
+- **待真机验收（未验证）**：适配器 `getUpdates` 是否只推本账号自己的会话。若它会把「主人发给**其他联系人**」的消息也推上来，则主人在别的单聊里发的 `/状态`、`/发 …` 也会被 A1 执行。验收方法：在另一个联系人的单聊里发一条 `/状态`，确认中台不执行、只落 `dropped`（`from_mismatch` 或按适配器语义丢弃）。
 - **A2 的正文临时文件有一个极端残留窗口**：`/发` 的正文写在 `os.tmpdir()` 的独占文件（`0o600`、`wx` 创建），
   正常路径下 spawn 结束（成功/失败/超时）都会删。但如果发送脚本超时被 kill、**紧接着进程本身也立即退出**
   （`finally` 来不及跑），该临时文件会留在系统临时目录，直到操作系统清理（重启/临时目录清理）或被人工删掉。

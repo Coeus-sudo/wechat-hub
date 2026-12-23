@@ -30,7 +30,6 @@ function policyCfg(ctx, extra) {
     allowDirs: [sendDirOf(ctx)],
     maxBytes: 1048576,
     allowedExt: ['.jpg'],
-    maxItemsPerMessage: 1,
     ...(extra || {}),
   };
 }
@@ -91,6 +90,13 @@ try {
 
     check(validateSendPath(path.join(dir, 'missing.jpg'), allow, 1024, ['.jpg']).reason === 'media_not_found',
       'validateSendPath reports media_not_found for a missing file');
+
+    // 安全 M1：UNC / 设备路径必须在词法层就拒。返回 media_not_allowed（而不是 media_not_found）
+    // 同时证明没有对 \\host\\share 触发 realpath/stat（那才会走 SMB）。
+    check(validateSendPath('\\\\host\\share\\x.png', allow, 1024, ['.jpg']).reason === 'media_not_allowed',
+      'M1: a UNC path (backslash form) is rejected lexically');
+    check(validateSendPath('//host/share/x.png', allow, 1024, ['.jpg']).reason === 'media_not_allowed',
+      'M1: a UNC path (slash form) is rejected lexically');
 
     const big = ctx.mkMediaFile('unit-big.jpg', 4096);
     check(validateSendPath(big, allow, 1024, ['.jpg']).reason === 'media_too_large',
@@ -236,6 +242,28 @@ try {
     check(sent.length === 0, 'rejected media rows never reach the sending state', JSON.stringify(sent));
     check(!fs.existsSync(path.join(ctx.files.stub, 'sendmedia-log.jsonl')),
       'api.sendMedia is never called for a rejected media row');
+  }
+
+  // ------------------------- 5b) L-a: a 2-item row is always media_too_many (hard rule)
+  {
+    const ctx = newCtx({ adapter: { sendMedia: true } });
+    const a = ctx.mkMediaFile('dup-a.jpg', 32);
+    const b = ctx.mkMediaFile('dup-b.jpg', 32);
+    setupMedia(ctx);
+    // 即使配置想放宽（maxItemsPerMessage 已不是配置键，这里写成未知键也只告警）
+    ctx.writeCommands({ version: 1, triggers: ['/'], commands: {}, media: { allowDirs: [sendDirOf(ctx)], maxItemsPerMessage: 5 } });
+    appendOutboxRow(ctx, { id: 'msg_media_two_items', body: '', media: [{ path: a }, { path: b }] });
+    const run = startHub(ctx);
+    const done = await waitFor(() => lastStateFor(ctx, 'msg_media_two_items') === 'given_up', 25000);
+    await stopHub(run);
+
+    check(done && givenUpReason(ctx, 'msg_media_two_items') === 'media_too_many',
+      'L-a: a 2-item media row is refused with media_too_many (single item is a hard rule)',
+      `${lastStateFor(ctx, 'msg_media_two_items')} / ${givenUpReason(ctx, 'msg_media_two_items')}`);
+    check(!rowsFor(ctx, 'msg_media_two_items').some((r) => r.state === 'sending'),
+      'L-a: nothing is sent for a multi-item media row');
+    check(!fs.existsSync(path.join(ctx.files.stub, 'sendmedia-log.jsonl')),
+      'L-a: a multi-item media row never calls sendMedia');
   }
 
   // --------------------------------- 5+6) media_too_many / media_text_too_long

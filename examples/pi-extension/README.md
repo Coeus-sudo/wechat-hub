@@ -121,7 +121,7 @@ JSON 对象。键可写成**短 camelCase**（`botDirs` …）或**环境变量�
 {
   "botDirs": "<bot-cwd>;<bot-cwd2>",
   "sendPs1": "<repo>/wechat-send.ps1",
-  "pauseFile": "~/.pi/agent/extensions/wechat-commands.pause",
+  "pauseFile": "<扩展目录绝对路径>/wechat-commands.pause",
   "trigger": "@<trigger>",
   "maxText": 4000,
   "timeoutMs": 15000
@@ -144,6 +144,7 @@ JSON 对象。键可写成**短 camelCase**（`botDirs` …）或**环境变量�
 ### 与暂停文件（pauseFile）的关系
 
 - **配置文件**控制「扩展到哪儿生效、用什么参数」；**pauseFile** 是「立刻停用开关」。
+- `pauseFile` 必须是**绝对路径**（扩展不做 `~` 展开；写成 `~/...` 会静默失效——这是应急开关，别踩这个坑）。
 - 灰度最省事的组合：配置文件里写好 `botDirs`/`sendPs1`（② 路径），再用
   `touch <pauseFile>` / 删掉 `<pauseFile>` 做**秒级开关**，两边都不用重启。
 - 想彻底回滚：删掉配置文件（或删 `WECHAT_HUB_EXT_BOT_DIRS`）+ 删扩展文件，见「一键回滚」。

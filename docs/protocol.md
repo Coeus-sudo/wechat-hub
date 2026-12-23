@@ -88,10 +88,10 @@ queued ──(可发)──> sending ──(成功)──> delivered(messageId)
 规则（按顺序）：
 
 1. **形状**：`media` 可选数组；元素为 `{path: string(必填), mime: string(可选，空串=由扩展名推断), kind: 'image'(MVP 唯一值)}`。中台只做「数组 + 截断 + 白名单字段清洗」，不解析任何线上形状。
-2. **条数**：`media.length > media.maxItemsPerMessage`（默认 1）→ 首行即 `given_up(reason:"media_too_many")`，不发送、不消耗配额。
+2. **条数（硬规则）**：`media.length > 1` → 首行即 `given_up(reason:"media_too_many")`，不发送、不消耗配额（MVP 固定单图，没有可配置的条数上限）。
 3. **body 可空**：`media` 存在时 `body` 缺省/空字符串合法（不走 `body_empty`）。无 `media` 的行行为不变。
 4. **不拆段**：`splitParts` / `maxCharsPerMessage` 只作用于 `body`；`media` 不参与分段。媒体行 `body` 非空且超 `maxCharsPerMessage` → `given_up(reason:"media_text_too_long")`（MVP 不把一张图拆成多段，也不重复发同一张图）。
-5. **发送前预检**（全部在 hub 侧完成，不通过即 `given_up`，不落发送日志原文）：文件 **realpath** 必须落在 `media.allowDirs` 之一之下（`..` 段、非绝对路径、符号链接/junction 逃逸一律拒），扩展名 ∈ `media.allowedExt`，大小 ≤ `media.maxBytes`。逐条 reason 见 `docs/adapter-api.md` §1.7。
+5. **发送前预检**（全部在 hub 侧完成，不通过即 `given_up`，不落发送日志原文）：文件 **realpath** 必须落在 `media.allowDirs` 之一之下（`..` 段、非绝对路径、符号链接/junction 逃逸一律拒），扩展名 ∈ `media.allowedExt`，大小 ≤ `media.maxBytes`。**UNC / 设备路径**（`\\host\share`、`//host/share`、`\\?\`）在词法层直接拒（不触发任何 fs 调用，避免对远端发起 SMB 连接）。逐条 reason 见 `docs/adapter-api.md` §1.7。
 6. **一次调用 = 一次尝试**：hub 对媒体行**绝不自动重试**。失败一律 `given_up`，reason 分类表见 `docs/adapter-api.md` §1.7；成功写 `delivered`（带 `messageId`）。
 7. **风控节流**（唯一会产生 `throttled` 的媒体状态）：`media.quotaPerHour`（默认 6，0=不限）→ `throttled(reason:"media_quota")`；`media.minSendIntervalMs`（默认 60000，独立于 `minSendIntervalMs`）→ `throttled(reason:"media_min_interval")`。配额只计「真的调了 `sendMedia`」的次数。
 8. **崩溃恢复**：进程死在发送中（最后一行是 `sending`）时，媒体行恢复为 `given_up(reason:"media_stale")`，**不重发**（无法确认图是否已发出，重发会让主人收到两张）。纯文本行的 stale `sending` 仍是原来的 `retried` 行为。
@@ -107,7 +107,7 @@ queued ──> sending ──(成功)──> delivered(messageId, mediaName/medi
    └─(预检不通过)──> given_up（不写 sending，不消耗配额）
 ```
 
-配置落点（**单源**）：运行参数 `media.dir`（env `WECHAT_HUB_MEDIA_DIR` 覆盖）/`timeoutMs`/`minSendIntervalMs`/`quotaPerHour` 在 `hub.json.media`；4 个策略键 `media.allowDirs`（默认 `[]` = 媒体发送关闭）/`maxBytes`/`allowedExt`/`maxItemsPerMessage` **只在 `commands.json.media`**（见 `docs/configuration.md` §1.3/§1.4）。
+配置落点（**单源**）：运行参数 `media.dir`（env `WECHAT_HUB_MEDIA_DIR` 覆盖）/`timeoutMs`/`minSendIntervalMs`/`quotaPerHour` 在 `hub.json.media`；3 个策略键 `media.allowDirs`（默认 `[]` = 媒体发送关闭）/`maxBytes`/`allowedExt` **只在 `commands.json.media`**（见 `docs/configuration.md` §1.3/§1.4）。
 
 ## 2. `hub-log.jsonl`
 

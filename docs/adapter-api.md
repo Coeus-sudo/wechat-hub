@@ -118,7 +118,7 @@ export async function sendMedia({
 - **成功判口径与文本一致**：`ret`/`errcode` 缺省或 0 且 `message_id`/`msg_id`/`svr_id` 之一非空；否则不算 `delivered`。
 - **路径不进日志**：中台只记 `mediaName`（basename）/`mediaBytes`/`mediaKind`。
 
-预检参数（**只在 `commands.json.media`**，见 `docs/configuration.md` §1.3/§1.4）：`allowDirs`（realpath 白名单）、`maxBytes`、`allowedExt`、`maxItemsPerMessage`（默认 1）。校验规则见 `docs/protocol.md` §1.5。
+预检参数（**只在 `commands.json.media`**，见 `docs/configuration.md` §1.3/§1.4）：`allowDirs`（realpath 白名单）、`maxBytes`、`allowedExt`。单条消息**固定只发 1 项媒体**（不是配置项）。校验规则见 `docs/protocol.md` §1.5。
 
 ### 1.5 可选导出 `downloadMedia`（入站媒体）
 
@@ -163,7 +163,7 @@ api.canSendMedia = typeof api.sendMedia === 'function';   // 出站媒体能力
 | reason | 什么时候 |
 |---|---|
 | `media_unsupported` | 适配器未导出 `sendMedia`（调用前判定） |
-| `media_not_allowed` | 路径不在 `media.allowDirs` 白名单内、含 `..`、不是绝对路径，或符号链接逃逸（中台预检；规则见 `docs/protocol.md` §1.5） |
+| `media_not_allowed` | 路径不在 `media.allowDirs` 白名单内、含 `..`、不是绝对路径、符号链接逃逸，或 UNC/设备路径（中台预检；规则见 `docs/protocol.md` §1.5） |
 | `media_not_found` | 文件不存在 / 无法 `stat` |
 | `media_too_large` | 超过 `media.maxBytes` |
 | `media_bad_ext` | 扩展名不在 `media.allowedExt` |
@@ -174,7 +174,7 @@ api.canSendMedia = typeof api.sendMedia === 'function';   // 出站媒体能力
 | `config_error` | `err.hubReason === 'config_error'`（适配器模块加载失败） |
 | `send_rejected` | 其余非成功（ret/errcode 非 0、缺 message_id 等） |
 
-另有三个**队列级** reason 不来自适配器：`media_too_many`（`media.length > media.maxItemsPerMessage`）、`media_text_too_long`（媒体行 `body` 超 `maxCharsPerMessage`，不拆段）、`media_stale`（进程在发送中崩溃，恢复时无法确认是否已发出，因此不重发）。
+另有三个**队列级** reason 不来自适配器：`media_too_many`（`media.length > 1`，MVP 硬规则）、`media_text_too_long`（媒体行 `body` 超 `maxCharsPerMessage`，不拆段）、`media_stale`（进程在发送中崩溃，恢复时无法确认是否已发出，因此不重发）。
 
 **所有媒体出站失败都写 `given_up`**（不写 `failed`/`throttled` 退避）；成功写 `delivered`（带 `messageId`）。唯一的 `throttled` 是风控口径的 `media_quota` / `media_min_interval`（见 `docs/protocol.md` §1.5）。
 

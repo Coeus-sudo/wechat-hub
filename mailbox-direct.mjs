@@ -1,3 +1,4 @@
+// [兼容说明] 本文件已被 pi 扩展取代（examples/pi-extension/wechat-commands.ts，input 事件层拦截、0 token），只保留兼容；新部署优先用扩展，不要两套触发词同时启用。
 // mailbox-direct.mjs — Orca「发信箱」直达手机（旁路 tail 指定会话的 pi 会话 jsonl）。
 // 消息以 TRIGGER（环境变量 MAILBOX_DIRECT_TRIGGER，默认 @owner）开头，
 // 后跟至少一个空白与正文；只有匹配的消息会经 wechat-send.ps1 -Origin gateway 入队。

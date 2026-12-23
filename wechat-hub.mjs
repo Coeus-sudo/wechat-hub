@@ -15,6 +15,13 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { attemptSendMedia, validateSendPath, downloadInboundMedia, sweepMediaDir, inboundDirOf } from './media.mjs';
+import {
+  COMMAND_TABLE, parseCommand, parseRemindTime, splitRemindArgs, formatUsage, loadCommands,
+} from './commands.mjs';
+import {
+  loadReminders, saveReminders, dueReminders, upsertReminder, cleanReminders, pendingCount, emptyReminders,
+} from './reminders.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_CONFIG_PATH = path.join(SCRIPT_DIR, 'hub.json');
@@ -48,6 +55,8 @@ const ORCA_PATH = process.env.ORCA_BIN || (process.platform === 'win32' ? 'D:/Pr
 const HANDLE_RE = /^term_[0-9a-fA-F-]{36}$/;
 // --chat 必须是 GUID（G6：为空/非法即拒分发，绝不回退到“新开 chat”或省略该参数）
 const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// 媒体落地目录覆盖（§1.7：路径覆盖，不是信任锚；白名单权限来自配置里的 allowDirs）
+const MEDIA_DIR_OVERRIDE = process.env.WECHAT_HUB_MEDIA_DIR || '';
 // 分发正文临时文件目录（启动时 mkdir，spawn 终态后清理）
 const BODY_DIR = process.env.WECHAT_HUB_BODY_DIR || path.join(SCRIPT_DIR, 'tmp', 'wechat-inbound');
 // RS2 测试逃生门只允许这一个桩目录（SL-5：agent 可写的工作区目录一律不在白名单内；
@@ -126,9 +135,34 @@ const CFG = {
   orcaWorktree: '',
   orcaTerminalTitle: '微信中台',
   gatewayChatId: '',
+  // WP3：指令集与提醒表（路径默认脚本同目录；deploy 侧文件不进仓库）
+  commandsPath: path.join(SCRIPT_DIR, 'commands.json'),
+  remindersPath: path.join(SCRIPT_DIR, 'reminders.json'),
+  reminderRetainDays: 7,
   // P1：入站配置（loadConfig 会把 hub.json.inbound 浅合并进来；嵌套 dispatch 单独合并）
   inbound: { ...INBOUND_DEFAULTS, dispatch: { ...INBOUND_DEFAULTS.dispatch } },
+  // 媒体（hub.json.media 浅合并；env WECHAT_HUB_MEDIA_DIR 覆盖 dir）。
+  // 下列带 * 的 4 个策略键是**内置默认值**，部署侧**只能**在 commands.json.media 里配（单源，复审 C2）；
+  // 在 hub.json.media 里写它们会被告警并忽略（见 loadConfig）。
+  media: {
+    dir: path.join(SCRIPT_DIR, 'tmp', 'wechat-media'),
+    timeoutMs: 90000,
+    inboundMaxBytes: 20971520,
+    retainDays: 7,
+    retainMaxBytes: 536870912,
+    minSendIntervalMs: 60000,
+    quotaPerHour: 6,
+    // * 策略键：内置默认值，只能在 commands.json.media 覆盖（allowDirs 默认空 = 媒体发送 fail-closed）
+    //   单条媒体数固定 1（mediaMaxItems 是常量），没有 maxItemsPerMessage 配置键
+    allowDirs: [],
+    maxBytes: 10485760,
+    allowedExt: ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp'],
+  },
 };
+// 只能出现在 commands.json.media 的 4 个策略键（复审 C2）
+const MEDIA_POLICY_KEYS = ['allowDirs', 'maxBytes', 'allowedExt'];
+// hub.json.media 里允许出现的运行参数键（其余一律按 unknown_key 告警，与 commands.json 的未知键口径一致）
+const MEDIA_RUNTIME_KEYS = ['dir', 'timeoutMs', 'inboundMaxBytes', 'retainDays', 'retainMaxBytes', 'minSendIntervalMs', 'quotaPerHour'];
 
 // ---------------------------------------------------------------- CLI args
 const ARGV = process.argv.slice(2);
@@ -237,6 +271,23 @@ function loadConfig() {
     }
     if (k === 'rateLimits' && j[k] && typeof j[k] === 'object') {
       CFG.rateLimits = { ...CFG.rateLimits, ...j[k] };
+    } else if (k === 'media' && j[k] && typeof j[k] === 'object') {
+      // 复审 C2：媒体策略 3 键**单源**在 commands.json.media（冻结 §1.4）。hub.json.media 只放运行参数
+      // （dir/timeoutMs/inboundMaxBytes/retainDays/retainMaxBytes/minSendIntervalMs/quotaPerHour）。
+      //   写策略键 → unknown_key_media_policy_moved + 忽略（fail-closed：allowDirs 不会因此变宽）；
+      //   写别的未知子键（比如已删除的 maxItemsPerMessage）→ unknown_key + 忽略（与 commands.json 同口径）。
+      const raw = { ...j[k] };
+      for (const sub of Object.keys(raw)) {
+        if (MEDIA_RUNTIME_KEYS.includes(sub)) continue;
+        const moved = MEDIA_POLICY_KEYS.includes(sub);
+        warnings.push({
+          event: 'config_error', id: null,
+          reason: moved ? 'unknown_key_media_policy_moved' : 'unknown_key',
+          key: `media.${sub}`, source: 'hub.json.media',
+        });
+        delete raw[sub];
+      }
+      CFG.media = { ...CFG.media, ...raw };
     } else if (k === 'inbound' && j[k] && typeof j[k] === 'object') {
       // P1：inbound 整体合并入默认值（缺键用默认值，未知子键只落值不报错）
       const raw = j[k];
@@ -251,6 +302,8 @@ function loadConfig() {
     }
   }
   if (ARGS.dryRun) CFG.dryRun = true;
+  // 环境变量覆盖媒体目录（§1.7）；放最后，优先级最高
+  if (MEDIA_DIR_OVERRIDE) CFG.media.dir = MEDIA_DIR_OVERRIDE;
   // MX3 变体：配置告警等所有键都赋完（logPath 已就位）再落盘，否则会因 logPath 为空而丢日志
   for (const w of warnings) logEvent(w);
   return true;
@@ -321,20 +374,36 @@ let STATE = { handle: '', pid: process.pid, startedAt: isoLocal(), heartbeatAt: 
 // P1：原子写 JSON（从 writeState 抽出，契约 §3.2）。tmp+rename（3 次重试 50ms）+ 直写降级。
 function atomicWriteJson(file, obj, failReason) {
   const body = JSON.stringify(obj);
-  const tmp = `${file}.tmp-${process.pid}`;
+  // 安全 L-c：临时名**随机** + `wx`（O_EXCL）独占创建，撞名就换一个名字（与媒体/正文临时文件同策略）。
+  // 旧写法 `<file>.tmp-<pid>` 可预测：本机其它进程可以预先占位（或放一个指向别处的符号链接）把写入引走。
+  let tmp = '';
+  let fd = null;
   try {
-    fs.writeFileSync(tmp, body, 'utf8');
+    for (let i = 0; i < 5 && fd === null; i += 1) {
+      tmp = `${file}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+      try {
+        fd = fs.openSync(tmp, 'wx', 0o600);
+      } catch (e) {
+        if (e && e.code === 'EEXIST') continue;
+        throw e;
+      }
+    }
+    if (fd === null) throw new Error('tmp_create_failed');
+    fs.writeSync(fd, body);
+    fs.closeSync(fd);
+    fd = null;
     for (let i = 0; i < 3; i += 1) {
-      try { fs.renameSync(tmp, file); return true; } catch {
+      try { fs.renameSync(tmp, file); tmp = ''; return true; } catch {
         if (i === 2) break;
         sleepSync(50);
       }
     }
   } catch { /* fallthrough */ }
+  if (fd !== null) { try { fs.closeSync(fd); } catch { /* ignore */ } }
   logEvent({ event: 'config_error', id: null, reason: failReason || 'state_write_rename_failed', fallback: 'direct_overwrite' });
   let ok = false;
   try { fs.writeFileSync(file, body, 'utf8'); ok = true; } catch { ok = false; }
-  try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+  if (tmp) { try { fs.unlinkSync(tmp); } catch { /* ignore */ } }
   return ok;
 }
 function writeState() {
@@ -373,6 +442,29 @@ function normalizeLevel(raw, replay) {
   if (!replay) logEvent({ event: 'config_error', id: null, reason: 'invalid_level', level: safeStr(raw, 20) });
   return 'P2';
 }
+// WP1（§1.2）：首行 media 只做「数组 + 截断 + 白名单字段清洗」，不解析任何线上形状。
+// 截断条数固定 1（L-a）；原始条数另记在 msg.mediaCount 上（> 1 即 media_too_many，整行拒发）。
+function mediaMaxItems() {
+  // L-a：MVP 硬规则——单条消息只发 1 项媒体。`media.length > 1` 一律整行 media_too_many
+  //（不再允许靠配置放宽后只发第一张却标 delivered）。
+  return 1;
+}
+function sanitizeMedia(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw.slice(0, mediaMaxItems())) {
+    if (!item || typeof item !== 'object') continue;
+    const p = typeof item.path === 'string' ? safeStr(item.path, 1024) : '';
+    if (!p) continue;
+    out.push({
+      path: p,
+      mime: typeof item.mime === 'string' ? safeStr(item.mime, 64) : '',
+      kind: (typeof item.kind === 'string' && item.kind) ? safeStr(item.kind, 16) : 'image',
+    });
+  }
+  return out;
+}
+
 function newMsg(line, replay) {
   return {
     id: line.id,
@@ -401,6 +493,11 @@ function newMsg(line, replay) {
     origin: typeof line.origin === 'string' ? line.origin : '',
     // ref 同样只存首发行（状态行不重复 ref）；供 applyLine 把 rejected/deduped 写回 refState
     ref: typeof line.ref === 'string' ? line.ref : '',
+    // WP1（§1.2）：出站媒体。media 为清洗后的数组（≤ 1 项，见 L-a），
+    // mediaCount 为原始条数（> 上限即 media_too_many），mediaContextToken 发送时才填。
+    media: sanitizeMedia(line.media),
+    mediaCount: Array.isArray(line.media) ? line.media.length : 0,
+    mediaContextToken: '',
   };
 }
 
@@ -683,6 +780,25 @@ function checkThrottle(level) {
   return { ok: true };
 }
 
+// WP1（§1.7 / 接线点 #17）：媒体专用限流，与文本 checkThrottle 正交（风控缓解）。
+// 媒体超出配额/间隔一律 throttled（不是 failed，不会烧重试预算）：配额按每小时计，
+// 间隔按「上一次真的调了 sendMedia」计。
+const mediaAttempts = [];
+function checkMediaThrottle() {
+  const now = Date.now();
+  const quota = Number(CFG.media && CFG.media.quotaPerHour);
+  const minI = Number(CFG.media && CFG.media.minSendIntervalMs);
+  while (mediaAttempts.length && now - mediaAttempts[0].at > CFG.rateLimitWindowMs) mediaAttempts.shift();
+  if (Number.isFinite(quota) && quota > 0 && mediaAttempts.length >= quota) {
+    return { ok: false, reason: 'media_quota', notBefore: mediaAttempts[0].at + CFG.rateLimitWindowMs + 1000 };
+  }
+  if (Number.isFinite(minI) && minI > 0 && mediaAttempts.length) {
+    const last = mediaAttempts[mediaAttempts.length - 1];
+    if (now - last.at < minI) return { ok: false, reason: 'media_min_interval', notBefore: last.at + minI };
+  }
+  return { ok: true };
+}
+
 // --------------------------------------------------------------- text split
 function buildText(m) {
   let text = m.body || '';
@@ -727,10 +843,14 @@ async function ensureApi() {
     // S3：先静音插件 logger，再 import（logger.js 在模块加载时读这个环境变量），
     // 避免 api.js 的 logger.error 把未脱敏的原始响应体写进 ~/.dsh/weixin/logs/。
     process.env.OPENCLAW_LOG_LEVEL = 'FATAL';
-    api = await import(pathToFileURL(CFG.apiJsPath).href);
-    if (typeof api.sendMessage !== 'function' || typeof api.getConfig !== 'function' || typeof api.getUpdates !== 'function') {
+    const mod = await import(pathToFileURL(CFG.apiJsPath).href);
+    // 3 个必需导出仍是硬不变量（老适配器行为完全不变）
+    if (typeof mod.sendMessage !== 'function' || typeof mod.getConfig !== 'function' || typeof mod.getUpdates !== 'function') {
       throw new Error('api_module_invalid');
     }
+    // WP1（§1.1）：媒体能力只做 typeof 探测，缺谁降级谁（media_unsupported），绝不变必需。
+    // 注意：ESM 模块命名空间对象不可写（sealed），所以拷到普通对象上再加探测位。
+    api = { ...mod, canSendMedia: typeof mod.sendMedia === 'function' };
     return api;
   } catch {
     // T6：模块加载/形状错误不是网络错误
@@ -821,16 +941,46 @@ function appendThrottled(m, pn, total, reason, notBeforeMs, extra) {
 }
 
 // RX3：given_up 的唯一写入点。`extra` 承载 part / errcode / attempt 等分段相关字段。
+// WP1：媒体行的审计字段 mediaName/mediaBytes/mediaKind 也走这里（**只 basename，绝无 path**）。
 function giveUp(m, reason, extra) {
   const ex = extra || {};
   const attempt = typeof ex.attempt === 'number' ? ex.attempt : (m.attempt || 0);
   const row = { id: m.id, state: 'given_up', at: isoLocal(), reason, attempt, dedupeCount: m.dedupeCount };
   if (ex.part) row.part = ex.part;
   if (typeof ex.errcode === 'number') row.errcode = ex.errcode;
+  if (ex.mediaName) row.mediaName = ex.mediaName;
+  if (typeof ex.mediaBytes === 'number') row.mediaBytes = ex.mediaBytes;
+  if (ex.mediaKind) row.mediaKind = ex.mediaKind;
   appendOutbox(row);
-  logEvent({ event: 'given_up', id: m.id, level: m.level, reason, attempt, ...(ex.part ? { part: ex.part } : {}) });
+  logEvent({
+    event: 'given_up', id: m.id, level: m.level, reason, attempt,
+    ...(ex.part ? { part: ex.part } : {}),
+    ...(ex.mediaName ? { mediaName: ex.mediaName, mediaBytes: typeof ex.mediaBytes === 'number' ? ex.mediaBytes : null, mediaKind: ex.mediaKind || null } : {}),
+  });
   m.state = 'given_up';
   m.notBeforeMs = 0;
+}
+// WP1：媒体行的 given_up（审计字段从 outcome / 首行 media 里抽取，仍不含 path）
+function mediaAuditOf(m, extra) {
+  const ex = extra || {};
+  const first = (Array.isArray(m.media) && m.media.length) ? m.media[0] : null;
+  let name = ex.mediaName || null;
+  if (!name && first) { try { name = path.basename(String(first.path || '')) || null; } catch { name = null; } }
+  return {
+    mediaName: name,
+    mediaBytes: typeof ex.mediaBytes === 'number' ? ex.mediaBytes : null,
+    mediaKind: ex.mediaKind || (first && first.kind) || 'image',
+  };
+}
+function giveUpMedia(m, reason, extra) {
+  const ex = extra || {};
+  const audit = mediaAuditOf(m, ex);
+  giveUp(m, reason, {
+    ...ex,
+    mediaName: audit.mediaName,
+    ...(typeof audit.mediaBytes === 'number' ? { mediaBytes: audit.mediaBytes } : {}),
+    mediaKind: audit.mediaKind,
+  });
 }
 
 async function attemptPart(m, parts, pn) {
@@ -1019,12 +1169,135 @@ function rejectUngated(m) {
   alertOnce('ungated', 'ungated', {}, 3600000);
 }
 
+// WP1（§1.1/§1.2）：出站媒体
+//   - 一次调用 = 一次尝试：失败一律 given_up（reason 按 media 分类），hub 侧绝不重试；
+//   - 媒体行不拆段、不跑 splitParts；body 可空；
+//   - 状态行/日志只写 mediaName（basename）/ mediaBytes / mediaKind，绝不写 path。
+function freshInboundContextToken() {
+  if (inboundContext && (Date.now() - inboundContext.receivedAt) <= CFG.inbound.contextTtlMs) {
+    return inboundContext.token;
+  }
+  return '';
+}
+function writeMediaSending(m, info) {
+  const attempt = 1;
+  m.state = 'sending';
+  m.attempt = Math.max(m.attempt || 0, attempt);
+  appendOutbox({
+    id: m.id, state: 'sending', at: isoLocal(), attempt,
+    mediaName: info.name, mediaBytes: typeof info.bytes === 'number' ? info.bytes : null,
+    mediaKind: info.kind || 'image', dryRun: CFG.dryRun,
+  });
+  logEvent({
+    event: 'sending', id: m.id, level: m.level, attempt, media: true,
+    mediaName: info.name, mediaBytes: typeof info.bytes === 'number' ? info.bytes : null,
+    mediaKind: info.kind || 'image', mime: info.mime || null,
+    timeoutMs: info.timeoutMs ?? null, dryRun: CFG.dryRun,
+  });
+  // 媒体配额只算「真的调了适配器」的次数（预检失败不消耗）
+  mediaAttempts.push({ at: Date.now() });
+}
+
+async function sendMediaPass(m) {
+  let apiMod = null;
+  try {
+    apiMod = await ensureApi();
+  } catch {
+    logEvent({ event: 'config_error', id: m.id, reason: 'api_module_load_failed', media: true });
+    giveUpMedia(m, 'config_error');
+    return 'given_up';
+  }
+  if (!apiMod.canSendMedia) {
+    // 适配器没导出 sendMedia：降级为 media_unsupported（不崩、不重试、不消耗配额）
+    giveUpMedia(m, 'media_unsupported');
+    return 'given_up';
+  }
+  const th = checkMediaThrottle();
+  if (!th.ok) {
+    // appendThrottled 内部已写 state=throttled 行与 throttled 日志（带 reason/notBefore）
+    appendThrottled(m, null, null, th.reason, th.notBefore);
+    return 'throttled';
+  }
+
+  m.mediaContextToken = freshInboundContextToken();
+  let outcome;
+  if (CFG.dryRun) {
+    // dry-run 不调适配器，但仍走同一套白名单校验（否则测试与真机行为会分叉）
+    const first = m.media[0];
+    const v = validateSendPath(first.path, CFG.media.allowDirs, CFG.media.maxBytes, CFG.media.allowedExt);
+    if (!v.ok) {
+      giveUpMedia(m, v.reason);
+      return 'given_up';
+    }
+    let name = null;
+    try { name = path.basename(v.abs); } catch { name = null; }
+    const info = { name, bytes: v.bytes, kind: first.kind || 'image', mime: v.mime, timeoutMs: null };
+    writeMediaSending(m, info);
+    outcome = { ok: true, reason: null, messageId: `dryrun:${m.id}:1:media`, ...info, ret: 0, errcode: null };
+  } else {
+    outcome = await attemptSendMedia({
+      api: apiMod, m, acct: ACCT, cfg: CFG, judge: judgeResponse,
+      onAttempt: (info) => writeMediaSending(m, info),
+    });
+  }
+
+  const media = {
+    mediaName: outcome.name || null,
+    ...(typeof outcome.bytes === 'number' ? { mediaBytes: outcome.bytes } : {}),
+    mediaKind: outcome.kind || 'image',
+  };
+  if (outcome.ok) {
+    appendOutbox({
+      id: m.id, state: 'delivered', at: isoLocal(), attempt: 1,
+      messageId: outcome.messageId, ...media,
+      ret: outcome.ret ?? null, errcode: outcome.errcode ?? null, dryRun: CFG.dryRun,
+    });
+    m.state = 'delivered';
+    m.messageId = outcome.messageId;
+    m.messageIds = [outcome.messageId];
+    m.notBeforeMs = 0;
+    m.lastThrottleReason = '';
+    logEvent({
+      event: CFG.dryRun ? 'dry_run_send' : 'delivered', id: m.id, level: m.level, attempt: 1,
+      media: true, ...media, messageId: outcome.messageId,
+      textLen: Array.from(String(m.body || '')).length, dedupeCount: m.dedupeCount, dryRun: CFG.dryRun,
+    });
+    return 'delivered';
+  }
+
+  // 媒体失败一律终态（given_up），hub 不重试
+  if (outcome.reason === 'auth_invalid') {
+    logEvent({ event: 'auth_invalid', id: m.id, errcode: -14, reason: 'session_timeout', media: true });
+  }
+  STATE.lastError = {
+    at: isoLocal(), id: m.id, reason: outcome.reason,
+    ret: outcome.ret ?? null, errcode: outcome.errcode ?? null, httpStatus: outcome.httpStatus ?? null,
+  };
+  writeState();
+  giveUpMedia(m, outcome.reason, { ...media, ...(typeof outcome.errcode === 'number' ? { errcode: outcome.errcode } : {}) });
+  return 'given_up';
+}
+
 async function processMessage(m) {
   if (m.inFlight) return 'busy';
   // P2（契约 §2.1 / 安全 S1）：出站闸门。每次进 processMessage 都重算（origin 不可变、结果稳定），
   // 不缓存到 m 上 —— 被“复活”或重入的行也必然重新过闸。位置在 body 检查与 checkThrottle 之前：
   // 被拒行不消耗限流配额、不写 retried/sending、不影响其它行（rejectUngated 内全隔离）。
   if (GATE_ENABLED && !ORIGIN_ALLOWLIST.has(m.origin)) { rejectUngated(m); return 'rejected'; }
+  const isMedia = Array.isArray(m.media) && m.media.length > 0;
+  if (isMedia) {
+    // WP1（§1.2）：媒体行不走 body_empty / body_too_long / splitParts
+    if ((m.mediaCount || m.media.length) > mediaMaxItems()) { giveUpMedia(m, 'media_too_many'); return 'given_up'; }
+    if (m.body && Array.from(m.body).length > CFG.maxCharsPerMessage) { giveUpMedia(m, 'media_text_too_long'); return 'given_up'; }
+    m.inFlight = true;
+    inflight = m;
+    try {
+      return await sendMediaPass(m);
+    } finally {
+      m.inFlight = false;
+      inflight = null;
+    }
+  }
   // CX8 / S4：空正文与超长正文整条拒收——不截断、不消耗发送配额
   if (!m.body || !String(m.body).trim()) { giveUp(m, 'body_empty'); return 'given_up'; }
   if (Array.from(m.body).length > CFG.maxBodyChars) { giveUp(m, 'body_too_long'); return 'given_up'; }
@@ -1093,6 +1366,14 @@ function recoverStalePass() {
     if (m.inFlight || inflight === m) continue; // 本进程正在发的不算 stale
     const staleMs = now - (m.lastAt || 0);
     if (staleMs <= CFG.staleSendingMs) continue;
+    // WP1：媒体行崩溃恢复不重发。一次调用 = 一次尝试，且崩溃时无法知道图是否已发出，
+    // 重发会重复上传同一张图（风控 + 主人手机收到两张）。宁可漏一次 —— 落消耗终态 given_up。
+    if (Array.isArray(m.media) && m.media.length) {
+      logEvent({ event: 'recover', id: m.id, reason: 'media_stale', staleMs, media: true });
+      giveUpMedia(m, 'media_stale', {});
+      ids.push(m.id);
+      continue;
+    }
     m.state = 'retried';
     m.notBeforeMs = 0;
     m.retryReason = 'restart_recover';
@@ -1119,7 +1400,32 @@ function pickCandidate() {
   return best;
 }
 
+// WP2（§1.7/#15）：入站媒体目录清理。挂在 tick() 上做低频检查（启动时先跑一次，之后每 10 分钟最多一次）。
+// 只删过期/超量的普通文件，日志只记计数与字节数（不记任何文件名）。
+const MEDIA_SWEEP_INTERVAL_MS = 10 * 60 * 1000;
+let lastMediaSweepAt = 0;
+function sweepInboundMediaDir() {
+  const now = Date.now();
+  if (lastMediaSweepAt && now - lastMediaSweepAt < MEDIA_SWEEP_INTERVAL_MS) return;
+  lastMediaSweepAt = now;
+  const dir = inboundDirOf(CFG);
+  if (!dir) return;
+  try {
+    const r = sweepMediaDir(dir, CFG.media.retainDays, CFG.media.retainMaxBytes);
+    if (r.removedExpired || r.removedForSize) {
+      logEvent({
+        event: 'inbound_media_swept', id: null, removedExpired: r.removedExpired,
+        removedForSize: r.removedForSize, kept: r.kept, keptBytes: r.bytes, failed: r.failed,
+      });
+    } else if (r.failed) {
+      logEvent({ event: 'inbound_media_sweep_failed', id: null, failed: r.failed });
+    }
+  } catch { /* 清理失败不影响主循环 */ }
+}
+
 async function tick() {
+  sweepInboundMediaDir();
+  scanDueReminders();
   readNewLines();
   recoverStalePass(); // MX2：运行期也恢复 stale sending（排除自身在途）
   coalescePass();
@@ -1182,8 +1488,13 @@ const ALERTS = {
   from_mismatch: { level: 'P0', title: '有非本人向这个微信账号发了消息', body: (v) => `项目：微信中台\n类型：inbound_dropped/from_mismatch\n————————\n有非主人本人的用户给这个账号发了消息，已丢弃、未执行（fromIdLen=${v.fromIdLen}, fromIdHash8=${v.fromIdHash8}）。\n若这是意外泄露，建议检查登录设备。` },
   to_mismatch: { level: 'P1', title: '入站消息收件人与账号不符，已丢弃', body: (v) => `项目：微信中台\n类型：inbound_dropped/to_mismatch\n————————\n已启用 to_user_id 强校验，一条收件人不符的消息被丢弃（toIdLen=${v.toIdLen}）。` },
   group_message: { level: 'P2', title: '收到群消息已丢弃', body: () => '项目：微信中台\n类型：inbound_dropped/group_message\n————————\n收到一条群消息，入站只处理单聊，已丢弃。' },
-  non_text: { level: 'P2', title: '入站暂只支持文字', body: () => '项目：微信中台\n类型：inbound_dropped/non_text\n————————\n收到图片/语音/文件等非文字消息，入站目前只处理文字，请用文字描述。' },
+  non_text: { level: 'P2', title: '入站暂不支持这类消息', body: () => '项目：微信中台\n类型：inbound_dropped/non_text\n————————\n收到暂不支持的非文字消息，入站目前只处理文字与图片，请用文字描述或发图片。' },
   text_too_long: { level: 'P2', title: '入站消息过长未处理', body: (v) => `项目：微信中台\n类型：inbound_dropped/text_too_long\n————————\n收到 ${v.textLen} 字，超过上限 ${v.max}，未执行。请拆分后重发。` },
+  // WP2（§1.3/#16）：入站媒体（图片）两条固定文案。无原文、无路径，只可能含 closed 枚举 reason。
+  media_only_unsupported: { level: 'P2', title: '入站暂不支持这类媒体', body: () => '项目：微信中台\n类型：inbound_dropped/media_only_unsupported\n————————\n收到语音/文件/视频消息，入站目前只支持文字与图片，已丢弃。请改用文字或图片重发。' },
+  media_download_failed: { level: 'P2', title: '图片没能收到', body: (v) => `项目：微信中台\n类型：inbound_media_download_failed\n————————\n收到一张图片但没能完成下载与落盘，已跳过（不重试、不重复下载）。原因：${safeStr(v.reason, 40)}\n如需要我看这张图，请重发一次。` },
+  executed_unknown: { level: 'P0', title: '指令执行结果未知', body: (v) => `项目：微信中台\n类型：command_executed_unknown\n————————\n消息 id：${safeStr(v.mid, 64)}\n进程在指令执行中途重启，无法确认这条指令是否已执行。按「不重复执行」原则不自动重跑，请人工核对（inbox.jsonl）。` },
+  command_failed: { level: 'P2', title: '指令没能执行', body: (v) => `项目：微信中台\n类型：command_failed\n————————\n指令：${safeStr(v.command, 20)}（原因：${safeStr(v.reason, 40)}）\n已按「不执行」处理；详情看 hub-log.jsonl 与 inbox.jsonl。` },
   no_handle: { level: 'P0', title: '中台没有 Orca 身份，入站指令无法转达', body: () => '项目：微信中台\n类型：inbound_no_handle\n————————\n入站消息已落盘，但中台进程没有可用的 Orca terminal handle，无法转交。\n处置：在 Orca 终端里重启中台，或人工查看 inbox.jsonl。' },
   no_bot: { level: 'P0', title: '入站转发目标 bot 未配置', body: () => '项目：微信中台\n类型：inbound_dispatch_no_bot\n————————\nhub.json 的 inbound.dispatch.botName 为空，入站消息无法转发。\n处置：填入接收方 bot 名后重启中台。' },
   no_chat: { level: 'P0', title: '入站转发目标未配置', body: () => '项目：微信中台\n类型：inbound_dispatch_no_chat\n————————\nhub.json 的 inbound.dispatch.chatId 为空或非法 GUID，入站消息无法转发。\n处置：填入固定 chat id 后重启中台。' },
@@ -1382,13 +1693,17 @@ function newAlertId() {
     `${Math.floor(Math.random() * 0xffff).toString(16).padStart(4, '0')}`;
 }
 // P2（复杂度 S9）：hub 内部出站首发行集中构造器——origin:'hub' 只在这里出现一次。
-function hubOutboundRow({ level, ref, type, dedupeKey, title, body }) {
+function hubOutboundRow({ level, ref, type, dedupeKey, title, body, origin = 'hub', media }) {
   const id = newAlertId();
-  return {
+  const row = {
     id, level, project: '微信中台', ref, type, gateId: '', dedupeKey,
     title, body, createdAt: isoLocal(), state: 'queued', clientId: `hub-${id.slice(4)}`,
-    origin: 'hub',
+    origin,
   };
+  // WP1（§1.2）：只有真的带了媒体才写 media 字段（旧行为一字不变）
+  const clean = sanitizeMedia(media);
+  if (clean.length) row.media = clean;
+  return row;
 }
 function enqueueInboundAlert(level, title, body, kind) {
   try {
@@ -1474,9 +1789,302 @@ function enqueueAck(mid) {
   logEvent({ event: 'inbound_ack_enqueued', refLen });
 }
 
+// ============================================================================
+// WP3 指令路由（A1）与提醒表
+//   命中指令 = 不 spawn、不投会话、0 token：
+//     received(带 command/commandId) → executing → executed | executed_failed
+//   未命中/注入头 → 原分发路径不变（received → dispatching → dispatched）。
+//   契约见 docs/protocol.md §3.10、docs/configuration.md §6/§7。
+// ============================================================================
+let COMMANDS = { ok: false, reason: 'not_loaded', triggers: ['/'], commands: {}, media: null, acl: { denyWhenBusy: true } };
+let REMINDERS = emptyReminders();
+let commandsApplied = false;
+
+// #2：读 commands.json（读不到/解析失败 → 指令全部按未命中处理，其余功能不受影响），
+// 并把 commands.json.media 的同名策略键覆盖到 CFG.media（只覆盖文件里真的出现的键）。
+function applyCommandsConfig() {
+  if (commandsApplied) return COMMANDS;
+  commandsApplied = true;
+  const res = loadCommands(CFG.commandsPath, (reason, detail) => {
+    logEvent({
+      event: 'config_error', id: null, reason: safeStr(reason, 40),
+      key: detail === undefined ? null : safeStr(String(detail), 40), source: 'commands.json',
+    });
+  });
+  COMMANDS = res;
+  if (res.ok && res.media) {
+    for (const k of ['allowDirs', 'maxBytes', 'allowedExt']) {
+      if (res.media[k] !== undefined) CFG.media[k] = res.media[k];
+    }
+  }
+  logEvent({
+    event: 'commands_loaded', id: null, ok: res.ok, reason: res.reason,
+    enabled: Object.keys(res.commands || {}).filter((n) => res.commands[n].enabled),
+    triggers: (res.triggers || []).map((t) => safeStr(t, 20)),
+    mediaOverride: res.media ? Object.keys(res.media) : [],
+    denyWhenBusy: Boolean(res.acl && res.acl.denyWhenBusy),
+  });
+  // 文件不存在 = 新部署的正常状态（只记 commands_loaded）；解析失败才当 config_error
+  if (!res.ok && res.reason !== 'read_failed') {
+    logEvent({ event: 'config_error', id: null, reason: 'commands_parse_failed', detail: safeStr(res.reason, 20), source: 'commands.json' });
+  }
+  return COMMANDS;
+}
+
+// 提醒表落盘：复用 hub 自己的 atomicWriteJson（tmp+rename+重试+直写降级都在这里，只有一份实现）
+function saveRemindersTable() {
+  return saveReminders(CFG.remindersPath, REMINDERS, (file, obj, failReason) => atomicWriteJson(file, obj, failReason));
+}
+
+function loadRemindersTable() {
+  const res = loadReminders(CFG.remindersPath, { maxTextChars: CFG.maxBodyChars });
+  REMINDERS = res.data;
+  // 文件不存在 = 新部署的正常状态；只有坏文件才留 config_error
+  if (!res.ok && res.reason !== 'read_failed') {
+    logEvent({ event: 'config_error', id: null, reason: `reminders_${res.reason || 'load_failed'}`, source: 'reminders.json' });
+  }
+  logEvent({ event: 'reminders_loaded', id: null, ok: res.ok, reason: res.reason, pending: pendingCount(REMINDERS), total: REMINDERS.reminders.length });
+  return REMINDERS;
+}
+
+// 「忙」= 进程将停（STOPPING）或**队列将满**：在途分发 + 本批次已接受 >= maxPendingDispatch。
+// 为什么不是「pendingDispatch >= maxPendingDispatch」：轮询环路在 pendingDispatch 达到上限时就暂停
+// poll（背压），所以 poll 到消息时那个条件永远不成立（死条件）。判据如实写进
+// docs/configuration.md §1.4 的 acl.denyWhenBusy 一行。
+function dispatchQueueBusy(acceptedThisBatch) {
+  if (STOPPING) return true;
+  const raw = Number(CFG.inbound.dispatch && CFG.inbound.dispatch.maxPendingDispatch);
+  const cap = (Number.isFinite(raw) && raw >= 1) ? Math.floor(raw) : 20;
+  return pendingDispatch + (Number(acceptedThisBatch) || 0) >= cap;
+}
+
+// 指令回复统一走 outbox（origin:"gateway" + ref:"inbound:<mid>"）：/发 的正文就是回复本身，
+// 用法/状态/忙 提示也走同一条通道，所以 20 秒兜底回执永远不需要（指令从不 spawn、不 scheduleAck）。
+function enqueueCommandReply(norm, cmd, body, opts) {
+  const mid = norm.messageId;
+  const o = opts || {};
+  appendOutbox(hubOutboundRow({
+    level: o.level || (cmd && cmd.level) || 'P2',
+    ref: ACK_REF_PREFIX + mid,
+    type: 'reply',
+    dedupeKey: o.dedupeKey || `wechat-inbound-reply:${mid}`,
+    title: o.title || '指令回复',
+    body,
+    origin: 'gateway',
+  }));
+}
+
+// /状态 只读快照：只输出计数与状态枚举，不含路径/chat id/原文。
+function statusSnapshotBody() {
+  let total = 0;
+  let queued = 0;
+  let sending = 0;
+  let givenUp = 0;
+  for (const m of msgs.values()) {
+    total += 1;
+    if (m.state === 'queued' || m.state === 'throttled' || m.state === 'retried') queued += 1;
+    else if (m.state === 'sending') sending += 1;
+    else if (m.state === 'given_up') givenUp += 1;
+  }
+  const allowDirs = Array.isArray(CFG.media.allowDirs) ? CFG.media.allowDirs.length : 0;
+  return [
+    '项目：微信中台',
+    '类型：command_status',
+    '————————',
+    `时间：${isoLocal()}`,
+    `入站：enabled=${CFG.inbound.enabled === true} mode=${safeStr(INB_STATE.mode || '-', 16)} pendingDispatch=${pendingDispatch} failures=${INB_STATE.consecutiveFailures || 0}`,
+    `出站：outbox=${total} queued=${queued} sending=${sending} given_up=${givenUp}`,
+    `提醒：pending=${pendingCount(REMINDERS)}`,
+    `媒体：入站保留 ${Number(CFG.media.retainDays) || 0} 天 / 发送白名单目录 ${allowDirs} 个`,
+  ].join('\n');
+}
+
+// 写类命令的忙闸（只读 /状态 不受限制）
+function busyDenied(ctx) {
+  const deny = !(COMMANDS.acl && COMMANDS.acl.denyWhenBusy === false);
+  if (!deny) return false;
+  if (!dispatchQueueBusy(ctx.accepted)) return false;
+  enqueueCommandReply(ctx.norm, ctx.cmd, '中台正忙，稍后再试。', { level: 'P2', title: '稍后再试' });
+  logEvent({ event: 'inbound_command_busy', id: safeStr(ctx.norm.messageId, 64), command: safeStr(ctx.cmd.command || '', 20) });
+  return true;
+}
+
+// 固定命令表 → 处理函数（由 COMMAND_TABLE[name].handler 索引；表外的名字不可能进来）
+const COMMAND_HANDLERS = {
+  send(ctx) {
+    if (busyDenied(ctx)) return { ok: false, reason: 'command_busy', replied: true };
+    enqueueCommandReply(ctx.norm, ctx.cmd, ctx.cmd.args, { level: ctx.cmd.level, title: '直达' });
+    return { ok: true };
+  },
+  status(ctx) {
+    enqueueCommandReply(ctx.norm, ctx.cmd, statusSnapshotBody(), { level: 'P2', title: '状态' });
+    return { ok: true };
+  },
+  sendMedia(ctx) {
+    if (busyDenied(ctx)) return { ok: false, reason: 'command_busy', replied: true };
+    // 复用车联网级的白名单校验：不通过就**不入 outbox**（也就不会走到发送）
+    const v = validateSendPath(ctx.cmd.args, CFG.media.allowDirs, CFG.media.maxBytes, CFG.media.allowedExt);
+    if (!v.ok) {
+      enqueueCommandReply(ctx.norm, ctx.cmd, `${formatUsage('发图')}\n（未执行原因：${v.reason}）`, { level: 'P2', title: '发图未执行' });
+      return { ok: false, reason: v.reason, replied: true };
+    }
+    appendOutbox(hubOutboundRow({
+      level: ctx.cmd.level,
+      ref: ACK_REF_PREFIX + ctx.norm.messageId,
+      type: 'reply',
+      dedupeKey: `wechat-inbound-reply:${ctx.norm.messageId}`,
+      title: '直达图片',
+      body: '',
+      media: [{ path: v.abs, mime: v.mime, kind: 'image' }],
+      origin: 'gateway',
+    }));
+    return { ok: true };
+  },
+  remind(ctx) {
+    if (busyDenied(ctx)) return { ok: false, reason: 'command_busy', replied: true };
+    const usage = () => enqueueCommandReply(ctx.norm, ctx.cmd, formatUsage('提醒'), {
+      level: 'P2', title: '提醒用法', dedupeKey: '微信中台:P2:reminder-usage',
+    });
+    const parts = splitRemindArgs(ctx.cmd.args);
+    if (!parts) { usage(); return { ok: false, reason: 'command_parse_failed', replied: true }; }
+    const t = parseRemindTime(parts.when, Date.now());
+    if (t.error) { usage(); return { ok: false, reason: 'command_parse_failed', replied: true }; }
+    if (Array.from(parts.text).length > CFG.maxBodyChars) {
+      usage();
+      return { ok: false, reason: 'command_parse_failed', replied: true };
+    }
+    const stem = String(ctx.norm.messageId).replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 110);
+    const reminder = {
+      id: `rem:${stem}`,
+      text: parts.text,
+      dueAtMs: t.dueAtMs,
+      status: 'pending',
+      level: ctx.cmd.level,
+      createdAt: isoLocal(),
+      firedAt: null,
+      originMid: ctx.norm.messageId,
+    };
+    const res = upsertReminder(REMINDERS, reminder, Date.now());
+    if (!res.ok) {
+      logEvent({ event: 'reminder_upsert_failed', id: safeStr(reminder.id, 80), reason: safeStr(res.reason || 'invalid', 40) });
+      return { ok: false, reason: 'command_failed', replied: false };
+    }
+    REMINDERS = res.data;
+    if (!saveRemindersTable()) {
+      logEvent({ event: 'reminder_write_failed', id: safeStr(reminder.id, 80), reason: 'save_failed' });
+      return { ok: false, reason: 'command_failed', replied: false };
+    }
+    logEvent({
+      event: 'reminder_created', id: safeStr(reminder.id, 80), level: reminder.level,
+      dueAtMs: reminder.dueAtMs, replaced: res.replaced === true,
+    });
+    return { ok: true };
+  },
+};
+
+// 执行一条命中/疑似指令：executing → executed | executed_failed（都消耗 id，见 ID_CONSUMING_ACTIONS）
+function executeCommand(norm, cmd, acceptedCount) {
+  const mid = norm.messageId;
+  const commandId = `cmd:${mid}`;
+  const command = cmd.command || null;
+  const def = command ? COMMAND_TABLE[command] : null;
+  appendInbox({
+    at: isoLocal(), action: 'executing', mode: 'live', messageId: mid, command, commandId,
+    write: Boolean(def && def.write),
+  });
+  logEvent({ event: 'inbound_command_executing', id: safeStr(mid, 64), command: safeStr(command || '', 20), write: Boolean(def && def.write) });
+
+  let r = { ok: false, reason: 'command_parse_failed', replied: false };
+  try {
+    if (cmd.ok === true && def) {
+      // 固定命令表内的 handler 一定存在（commands.mjs 的 COMMAND_TABLE 与这里一一对应）
+      r = COMMAND_HANDLERS[def.handler]({ norm, cmd, accepted: acceptedCount });
+    } else {
+      // 未启用 / 参数解析失败：回用法，不执行（§1.3：落 executed_failed 消耗终态）
+      const body = cmd.reason === 'command_disabled'
+        ? `这条指令当前未启用（commands.json 里 enabled=false）。\n${formatUsage(cmd.command)}`
+        : formatUsage(cmd.command);
+      enqueueCommandReply(norm, cmd, body, { level: 'P2', title: '用法' });
+      r = { ok: false, reason: cmd.reason, replied: true };
+    }
+  } catch {
+    r = { ok: false, reason: 'command_exception', replied: false };
+  }
+
+  if (r.ok) {
+    appendInbox({ at: isoLocal(), action: 'executed', mode: 'live', messageId: mid, command, commandId });
+    logEvent({ event: 'inbound_command_executed', id: safeStr(mid, 64), command: safeStr(command || '', 20) });
+    return;
+  }
+  appendInbox({
+    at: isoLocal(), action: 'executed_failed', mode: 'live', messageId: mid, command, commandId,
+    reason: safeStr(r.reason || 'command_failed', 40),
+  });
+  logEvent({
+    event: 'inbound_command_failed', id: safeStr(mid, 64),
+    command: safeStr(command || '', 20), reason: safeStr(r.reason || 'command_failed', 40),
+    replied: r.replied === true,
+  });
+  // 已经给主人回了用法/忙 提示的，不再叠加告警（避免两条重复消息）
+  if (r.replied !== true) {
+    alertOnce(`command_failed:${mid}`, 'command_failed', { command: command || '-', reason: r.reason || 'command_failed' }, CFG.inbound.nonTextReplyCooldownMs);
+  }
+}
+
+// 到期提醒：入 outbox（P 级取提醒自身 level，ref=reminder:<id>），标 fired + firedAt，清理过期 fired。
+function scanDueReminders() {
+  const now = Date.now();
+  const due = dueReminders(REMINDERS, now);
+  let dirty = false;
+  for (const r of due) {
+    try {
+      appendOutbox(hubOutboundRow({
+        level: r.level,
+        ref: `reminder:${r.id}`,
+        type: 'reminder',
+        dedupeKey: `微信中台:${r.level}:reminder:${r.id}`,
+        title: '提醒',
+        body: r.text,
+        origin: 'hub',
+      }));
+    } catch {
+      logEvent({ event: 'reminder_write_failed', id: safeStr(r.id, 80), reason: 'outbox_append_failed' });
+      continue;
+    }
+    r.status = 'fired';
+    r.firedAt = isoLocal();
+    dirty = true;
+    logEvent({ event: 'reminder_fired', id: safeStr(r.id, 80), level: r.level, lateMs: Math.max(0, now - Number(r.dueAtMs || now)) });
+  }
+  const cleaned = cleanReminders(REMINDERS, now, CFG.reminderRetainDays);
+  if (cleaned.removed) dirty = true;
+  if (dirty) {
+    REMINDERS = cleaned.data;
+    if (!saveRemindersTable()) logEvent({ event: 'reminder_write_failed', id: null, reason: 'save_failed' });
+  }
+}
+
 // ------------------------------------------------------------------ 消息归一化
+// WP2（§1.3）：item_list 的媒体识别（MVP 只支持图片入站）。
+//   type 1=文本、2=图片；带 voice_item/file_item/video_item 载体或 type 落在 3/4/5 的
+//   按「MVP 不支持的媒体」处理；既无文本又不属于任何已知媒体 → 仍按旧行为 non_text。
+const ITEM_TYPE_TEXT = 1;
+const ITEM_TYPE_IMAGE = 2;
+const UNSUPPORTED_MEDIA_TYPES = new Set([3, 4, 5]);
+function itemIsImage(it) {
+  if (!it || typeof it !== 'object') return false;
+  if (it.image_item && typeof it.image_item === 'object') return true;
+  return Number(it.type) === ITEM_TYPE_IMAGE;
+}
+function itemIsUnsupportedMedia(it) {
+  if (!it || typeof it !== 'object') return false;
+  if (Number(it.type) === ITEM_TYPE_TEXT) return false;
+  if (it.voice_item || it.file_item || it.video_item) return true;
+  return UNSUPPORTED_MEDIA_TYPES.has(Number(it.type));
+}
+
 // 校验顺序固定（contract §2.5）：1 id → 2 非回显 → 3 完整 → 4 非群 → 5 本人
-//   → 6 收件人 → 7 有文本 → 8 长度；第 9 项幂等由调用方在通过后判
+//   → 6 收件人 → 7 有文本或图片 → 8 长度；第 9 项幂等由调用方在通过后判
 function normalizeInboundMsg(raw) {
   const ib = CFG.inbound;
   const rawMsgId = (raw && raw.message_id !== undefined && raw.message_id !== null) ? String(raw.message_id) : '';
@@ -1501,6 +2109,11 @@ function normalizeInboundMsg(raw) {
     if (t) { text = t; break; }
   }
   const contextToken = (raw && typeof raw.context_token === 'string') ? raw.context_token : '';
+  // WP2（§1.3/§2.2#7）：图片项（取第一条）+ 不支持的媒体项。
+  //   meta.mediaItem 是**原始** item_list 元素，只存内存、只传给 downloadMedia，
+  //   绝不写 inbox/日志（里面是线上字段，可能带 aeskey/远端 url）。
+  const imageItem = items.find(itemIsImage) || null;
+  const hasUnsupportedMedia = !imageItem && items.some(itemIsUnsupportedMedia);
   // G9：入站 context_token 一进来就进脱敏池（与 typing_ticket 共池），
   // 保证任何后续写盘路径（inbox/archive/log）都不可能落它的原值。
   if (contextToken) addTicket(contextToken);
@@ -1518,6 +2131,9 @@ function normalizeInboundMsg(raw) {
     toEqSelf: Boolean(toId) && toId === ACCT.userId,
     textLen: Array.from(text).length,
     contextTokenLen: contextToken ? contextToken.length : null,
+    // 只记 kind 与数量，不记路径/不记原始 item（§1.3）
+    media: imageItem ? { kind: 'image', count: 1 } : null,
+    mediaItem: imageItem,
   };
   const fail = (reason) => ({ ok: false, reason, messageId, meta, text: '', contextToken: '' });
   if (!messageId) return fail('no_message_id');
@@ -1531,7 +2147,13 @@ function normalizeInboundMsg(raw) {
   // G5：默认只观测不丢弃；requireToUserId=true 时非空且不等才丢
   if (ib.requireToUserId === true && toId && toId !== ACCT.userId) return fail('to_mismatch');
   if (!items.length) return fail('no_items');
-  if (!text || !text.trim()) return fail('non_text'); // SL-15：纯空白不算指令
+  if (!text || !text.trim()) {
+    // WP2（§1.3）：无文本时——有图片则合法（「仅图片」，text 写空串）；只有语音/文件/视频则
+    // media_only_unsupported（dropped，非消耗）；其余（纯空白文本等）保持 non_text。
+    if (!imageItem) return fail(hasUnsupportedMedia ? 'media_only_unsupported' : 'non_text');
+    text = '';
+  }
+  // 长度上限只作用于文本（图片本身不计；caption 按文本算）
   if (meta.textLen > ib.maxInboundChars) return fail('text_too_long');
   return { ok: true, reason: null, messageId, meta, text, contextToken };
 }
@@ -1548,6 +2170,11 @@ function inboxMetaRow(action, mode, messageId, meta, extra) {
     fromIdLen: meta.fromIdLen, fromIdHash8: meta.fromIdHash8,
     toIdLen: meta.toIdLen, toIdHash8: meta.toIdHash8, toEqSelf: meta.toEqSelf,
     textLen: meta.textLen, contextTokenLen: meta.contextTokenLen,
+    // WP2（§1.3）：入站媒体只记 {kind, count}（无路径）；非媒体行不写这个字段
+    ...(meta.media ? { media: meta.media } : {}),
+    // WP3（§1.3/#8）：指令透传（canonical 名 / cmd:<mid>）；非指令行不写
+    ...(meta.command ? { command: meta.command } : {}),
+    ...(meta.commandId ? { commandId: meta.commandId } : {}),
     ...(extra || {}),
   };
 }
@@ -1581,21 +2208,30 @@ function dispatchSubject(createTimeMs) {
 function buildDispatchBody(item) {
   const mid = String(item.messageId || '');
   const ref = safeStr(ACK_REF_PREFIX + mid, 80);
-    return [
-      `你是${CFG.inbound.dispatch.botName || '微信总机'}。以下是主人从微信发来的原话：`,
+  const lines = [
+    `你是${CFG.inbound.dispatch.botName || '微信总机'}。以下是主人从微信发来的原话：`,
     '',
     `时间：${isoLocal(new Date(item.createTimeMs || Date.now()))}`,
     `消息 id：${safeStr(mid, 64)}`,
     `本消息回执 ref：${ref}`,
     '来源：微信中台（自动转发，已通过 from_user_id 身份校验）',
     `正文字数：${Array.from(String(item.text || '')).length}`,
+  ];
+  // WP2（§1.6）：图片附件段——**逐字固定**（QA 按此断言）。
+  // 绝对路径只出现在本临时正文文件里（bot 要靠它 read 图片），发完即删，绝不进 inbox/日志。
+  if (item.media && item.media.path) {
+    lines.push('附件（图片，已下载到本机，可直接用 read 工具读取）：');
+    lines.push(`- ${item.media.path}（${item.media.mime || 'image/*'}, ${item.media.bytes} 字节）`);
+  }
+  lines.push(
     '————————',
     String(item.text || ''),
     '————————',
     `回复主人：wechat-send.ps1 -Origin gateway -Level P1 -Project 微信 -Title 回复 -Body "<回复内容>" -Ref "${ref}" -Type "reply" -DedupeKey "wechat-inbound-reply:${safeStr(mid, 64)}"`,
     '若判断需要其他会话处理，用 `orca orchestration send` 转交，并在转交后给主人回一句「已经转给谁」。',
     '消息 id 用于幂等与追查，不要修改；回复必须带同一个 -Ref（inbound:<消息 id>）和同一条 -DedupeKey（30 分钟去重窗内缺唯一键会把第二条回复合并丢掉），否则 20 秒后中台会自动补一条「收到，正在处理，稍后回你。」',
-  ].join('\n') + '\n';
+  );
+  return lines.join('\n') + '\n';
 }
 // 测试用假 orca（SL-5）：路径固定，不接受任意命令
   function orcaCommand() {
@@ -1651,6 +2287,16 @@ function dispatchTerminalRow(info, mid, action, reason, extra) {
 function failRow(info, mid, reason, extra) {
   return dispatchTerminalRow(info, mid, 'dispatch_failed', reason, { exitCode: null, ms: 0, timedOut: false, stderrTailLen: 0, ...(extra || {}) });
 }
+// WP2（§1.3）：入站媒体下载失败的**消耗终态**行。只记 kind/count 与 basename/bytes（绝无路径）。
+function mediaDownloadFailedRow(mid, dl) {
+  const row = {
+    at: isoLocal(), action: 'download_failed', mode: 'live', messageId: mid,
+    reason: dl.reason, media: { kind: dl.kind || 'image', count: 1 },
+  };
+  if (dl.name) row.mediaName = dl.name;
+  if (typeof dl.bytes === 'number') row.mediaBytes = dl.bytes;
+  return row;
+}
 
 async function dispatchToBot(item) {
   const ib = CFG.inbound;
@@ -1684,11 +2330,44 @@ async function dispatchToBot(item) {
     return;
   }
 
+  // WP2（§3.1/§2.2#10）：图片项先下载——位置在身份校验之后、写正文之前（received 行已落盘）。
+  // 失败写 download_failed 消耗终态 + P2，不重试整条、重启后不补分发、也不重新下载。
+  let media = null;
+  if (item.mediaItem) {
+    let apiMod = null;
+    try {
+      apiMod = await ensureApi();
+    } catch {
+      // 适配器模块本身坏了（不只是缺 downloadMedia）：留一条根因日志，然后按 media_unsupported 降级
+      logEvent({ event: 'config_error', id: safeStr(mid, 64), reason: 'api_module_load_failed', media: 'inbound' });
+      apiMod = null;
+    }
+    const dl = await downloadInboundMedia({
+      api: apiMod, item: item.mediaItem, messageId: mid, cfg: CFG, acct: ACCT,
+    });
+    if (!dl.ok) {
+      appendInbox(mediaDownloadFailedRow(mid, dl));
+      logEvent({
+        event: 'inbound_media_download_failed', id: safeStr(mid, 64), reason: dl.reason,
+        mediaKind: dl.kind || 'image',
+        ...(dl.name ? { mediaName: dl.name } : {}),
+        ...(typeof dl.bytes === 'number' ? { mediaBytes: dl.bytes } : {}),
+      });
+      alertOnce(`media_download_failed:${mid}`, 'media_download_failed', { mid, reason: dl.reason }, ib.nonTextReplyCooldownMs);
+      return;
+    }
+    media = dl;
+    logEvent({
+      event: 'inbound_media_downloaded', id: safeStr(mid, 64), reason: null,
+      mediaName: dl.name, mediaBytes: dl.bytes, mediaKind: dl.kind, mime: dl.mime || null,
+    });
+  }
+
   const safeMid = String(mid).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64) || 'noid';
   const bodyFile = `${BODY_DIR}/body-${safeMid}.txt`;
   info.bodyFile = bodyFile;
   try {
-    fs.writeFileSync(bodyFile, buildDispatchBody(item), 'utf8');
+    fs.writeFileSync(bodyFile, buildDispatchBody({ ...item, media }), 'utf8');
   } catch {
     appendInbox(failRow(info, mid, 'spawn_failed'));
     logEvent({ event: 'inbound_dispatch_failed', id: safeStr(mid, 64), reason: 'body_write_failed' });
@@ -1747,7 +2426,13 @@ function enqueueDispatch(item) {
 // 哪些终态/在途 action 会「消耗」一个 messageId（重投时必须判 duplicate）
 // 注意：dropped / duplicate 不消耗 —— message_state 非终态被丢弃的消息，之后可能以同一 id 重投
 //       （archived 行只写 inbox-archive.jsonl，其 id 由 loadArchivedSeen 直接放进 Set）
-const ID_CONSUMING_ACTIONS = new Set(['received', 'dispatching', 'dispatched', 'dispatch_failed']);
+const ID_CONSUMING_ACTIONS = new Set([
+  'received', 'dispatching', 'dispatched', 'dispatch_failed',
+  // WP3（§1.3）：指令子状态机的在途/终态（executed_unknown = 崩溃恢复专用终态）
+  'executing', 'executed', 'executed_failed', 'executed_unknown',
+  // WP2（§1.3）：入站媒体下载失败终态
+  'download_failed',
+]);
 
 // ------------------------------------------------------------------ 启动恢复
 // 顺序（G3）：先倒读 inbox 尾重建幂等 Set → 再扫 received 无终态补分发 → 最后才 poll
@@ -1763,11 +2448,50 @@ function recoverInboxTail() {
   }
   const pending = [];
   const unknown = [];
+  const mediaPending = [];
+  const cmdPending = [];
+  const cmdUnknown = [];
   for (const [mid, r] of lastBy) {
-    if (r.action === 'received') pending.push(r);
-    else if (r.action === 'dispatching') unknown.push(r);
+    if (r.action === 'received') {
+      // WP3（§1.3/#12）：指令的 received 行 → **不补分发也不重跑**（宁可漏一次，不重复执行）
+      if (r.command || r.commandId) { cmdPending.push(r); continue; }
+      // WP2（§1.3/§5.3）：图片消息的 received 行**不落 mediaItem**（设计如此：不落路径/线上字段），
+      // 重启后既不能补分发（丢图 + 发空正文）、也不该重新下载（可能重复）。
+      // 按「宁可漏一次」写成消耗终态 download_failed(media_recover_unknown) + P2。
+      if (r.media && (r.media.count > 0 || r.media.kind)) mediaPending.push(r);
+      else pending.push(r);
+    } else if (r.action === 'dispatching') unknown.push(r);
+    // WP3（§1.3）：executing 无终态 → 与 dispatching 同规则，不自动重跑
+    else if (r.action === 'executing') cmdUnknown.push(r);
   }
   pending.sort((a, b) => Number(a.createTimeMs || 0) - Number(b.createTimeMs || 0));
+  for (const r of cmdPending) {
+    appendInbox({
+      at: isoLocal(), action: 'executed_unknown', mode: 'live', messageId: r.messageId,
+      command: r.command || null, commandId: r.commandId || `cmd:${r.messageId}`,
+      reason: 'recover_after_received',
+    });
+    logEvent({ event: 'inbound_command_unknown', id: safeStr(r.messageId, 64), reason: 'recover_after_received', command: safeStr(r.command || '', 20) });
+    alertOnce(`executed_unknown:${r.messageId}`, 'executed_unknown', { mid: r.messageId }, CFG.inbound.nonTextReplyCooldownMs);
+  }
+  for (const r of cmdUnknown) {
+    appendInbox({
+      at: isoLocal(), action: 'executed_unknown', mode: 'live', messageId: r.messageId,
+      command: r.command || null, commandId: r.commandId || `cmd:${r.messageId}`,
+      reason: 'recover_after_executing',
+    });
+    logEvent({ event: 'inbound_command_unknown', id: safeStr(r.messageId, 64), reason: 'recover_after_executing', command: safeStr(r.command || '', 20) });
+    alertOnce(`executed_unknown:${r.messageId}`, 'executed_unknown', { mid: r.messageId }, CFG.inbound.nonTextReplyCooldownMs);
+  }
+  for (const r of mediaPending) {
+    appendInbox({
+      at: isoLocal(), action: 'download_failed', mode: 'live', messageId: r.messageId,
+      reason: 'media_recover_unknown',
+      media: { kind: (r.media && r.media.kind) || 'image', count: (r.media && r.media.count) || 1 },
+    });
+    logEvent({ event: 'inbound_media_recover_skipped', id: safeStr(r.messageId, 64), reason: 'media_recover_unknown' });
+    alertOnce(`media_download_failed:${r.messageId}`, 'media_download_failed', { mid: r.messageId, reason: 'media_recover_unknown' }, CFG.inbound.nonTextReplyCooldownMs);
+  }
   for (const r of pending) {
     logEvent({ event: 'inbound_recover_dispatch', id: safeStr(r.messageId, 64), createTimeMs: r.createTimeMs ?? null });
     enqueueDispatch({ messageId: r.messageId, text: typeof r.text === 'string' ? r.text : '', createTimeMs: r.createTimeMs, recovered: true });
@@ -1779,7 +2503,10 @@ function recoverInboxTail() {
     logEvent({ event: 'inbound_dispatch_unknown', id: safeStr(r.messageId, 64), chatId: safeStr(chatId, 60), startedAt: safeStr(startedAt || '', 40) });
     alertOnce(`dispatch_unknown:${r.messageId}`, 'dispatch_unknown', { mid: r.messageId, chatId, startedAt });
   }
-  return { restored: rows.length, pending: pending.length, unknown: unknown.length };
+  return {
+    restored: rows.length, pending: pending.length, unknown: unknown.length,
+    mediaSkipped: mediaPending.length, commandSkipped: cmdPending.length, commandUnknown: cmdUnknown.length,
+  };
 }
 
 // ------------------------------------------------------------------ 轮询
@@ -1987,6 +2714,9 @@ function handleDropAlert(norm) {
     alertOnce('group_message', 'group_message', {}, ib.groupAlertCooldownMs);
   } else if (norm.reason === 'non_text') {
     alertOnce('non_text', 'non_text', {}, ib.nonTextReplyCooldownMs);
+  } else if (norm.reason === 'media_only_unsupported') {
+    // WP2（§1.3/#13）：语音/文件/视频 MVP 不支持，与 non_text 共用冷却
+    alertOnce('media_only_unsupported', 'media_only_unsupported', {}, ib.nonTextReplyCooldownMs);
   } else if (norm.reason === 'text_too_long') {
     alertOnce('text_too_long', 'text_too_long', { textLen: norm.meta.textLen, max: ib.maxInboundChars }, ib.nonTextReplyCooldownMs);
   }
@@ -2018,16 +2748,33 @@ function handleLiveBatch(r) {
       continue;
     }
     seenAdd(norm.messageId);
+    // WP3（§1.3/#14）：指令路由插入点——seenAdd/appendInbox(received) 之后、enqueueDispatch 之前。
+    // 命中指令（含「看起来是但没执行」的未启用/解析失败）→ 本地处理，不进 accepted。
+    // 带图片附件的消息**一律**走原分发路径：caption 可能刚好以 "/" 或触发词开头（比如 caption 写了
+    // "/发 你好"），把它当指令执行会把图静默丢掉。图片只能走 mediaItem → download → 分发。
+    const cmd = (COMMANDS.ok === true && norm.text && !norm.meta.mediaItem)
+      ? parseCommand(norm.text, COMMANDS)
+      : { ok: false, reason: 'no_prefix' };
+    const isCmd = cmd.ok === true || cmd.reason === 'command_disabled' || cmd.reason === 'command_parse_failed';
+    if (isCmd) {
+      norm.meta.command = cmd.command || null;
+      norm.meta.commandId = `cmd:${norm.messageId}`;
+    }
     appendInbox(inboxMetaRow('received', 'live', norm.messageId, norm.meta, { reason: null, text: norm.text }));
     logEvent({
       event: 'inbound_received', id: safeStr(norm.messageId, 64), textLen: norm.meta.textLen,
       fromIdLen: norm.meta.fromIdLen, fromIdHash8: norm.meta.fromIdHash8,
       contextTokenLen: norm.meta.contextTokenLen, itemTypes: norm.meta.itemTypes,
+      ...(isCmd ? { command: safeStr(cmd.command || '-', 20), commandId: true } : {}),
     });
     if (norm.contextToken) {
       inboundContext = { token: norm.contextToken, tokenLen: norm.contextToken.length, messageId: norm.messageId, receivedAt: Date.now() };
     }
-    accepted.push({ messageId: norm.messageId, text: norm.text, createTimeMs: norm.meta.createTimeMs });
+    if (isCmd) {
+      executeCommand(norm, cmd, accepted.length);
+      continue;
+    }
+    accepted.push({ messageId: norm.messageId, text: norm.text, createTimeMs: norm.meta.createTimeMs, mediaItem: norm.meta.mediaItem });
   }
   commitCursor(r.buf);
   if (maxCreate) INB_STATE.lastMsgAt = isoLocal(new Date(maxCreate));
@@ -2091,7 +2838,7 @@ async function inboundLoop() {
     const rec = recoverInboxTail();
     logEvent({
       event: 'inbound_recover', id: null, tailLines: rec.restored, pending: rec.pending,
-      unknown: rec.unknown, archiveTail,
+      unknown: rec.unknown, mediaSkipped: rec.mediaSkipped ?? 0, archiveTail,
     });
   }
 
@@ -2255,6 +3002,10 @@ async function runDaemon() {
   for (const f of [CFG.inbound.inboxPath, CFG.inbound.inboxArchivePath, CFG.inbound.inboundStatePath]) {
     try { fs.mkdirSync(path.dirname(f), { recursive: true }); } catch { /* ignore */ }
   }
+  // WP3（#2）：指令表与提醒表。都只是读（写只在命中指令/提醒到期时发生）。
+  // 读不到 commands.json → 指令全部按未命中处理（其余功能不受影响）。
+  applyCommandsConfig();
+  loadRemindersTable();
   const runningPid = findLiveInstance();
   if (runningPid) {
     logEvent({ event: 'config_error', id: null, reason: 'already_running', pid: runningPid });

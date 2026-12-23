@@ -1,6 +1,6 @@
 # 适配器接口（`vendor/api.js`）
 
-中台不直接实现 iLink 协议，只通过一个 ESM 模块调用三个函数。默认路径是 `<repo>/vendor/api.js`，可用环境变量 `WECHAT_HUB_API_JS` 指向别处（`hub.json.apiJsPath` 必须与之 realpath 相同）。
+中台不直接实现 iLink 协议，只通过一个 ESM 模块调用三个必需函数。默认路径是 `<repo>/vendor/api.js`，可用环境变量 `WECHAT_HUB_API_JS` 指向别处（`hub.json.apiJsPath` 必须与之 realpath 相同）。
 
 > 仓库不附带第三方实现。你可以自己实现，或复用你已有的 openclaw-weixin / iLink 客户端（注意其许可证）。适配器加载时中台会设置 `OPENCLAW_LOG_LEVEL=FATAL` 来尽量压住第三方的日志。
 
@@ -85,7 +85,98 @@ export async function getUpdates({ baseUrl, token, get_updates_buf, timeoutMs, a
 | `context_token` | 可选；用于 8 分钟内的上下文回复；**中台只存内存，不落盘** |
 | `client_id` | `message_id` 缺失时的后备 id |
 
-> 只有单聊文本会被执行。图片/语音/文件等非文本消息会以 `non_text` 丢弃并回一条 P2 提示（带冷却）。
+> 单聊文本会被执行；图片（`item_list` 里的 `type:2`）需要适配器导出 `downloadMedia` 才能入站（见 §1.5、`docs/protocol.md` §3.9）。语音/文件/视频（MVP）仍以 `media_only_unsupported` 丢弃，其它无法识别的非文本以 `non_text` 丢弃，两者都回一条 P2 提示（带冷却）。
+
+### 1.4 可选导出 `sendMedia`（出站媒体）
+
+> **适配器 v2**。仍然是**可选**导出：不导出它，中台照常启动，只是出站媒体行降级为 `given_up(reason:"media_unsupported")`（见 §1.6）。三个必需导出（§1）不变。
+
+```js
+// 本地文件 → 上传 → 发送（一条消息，单图、默认不带 caption）。
+// 成功返回必须与 sendMessage 同形、能过同一套成功判定：
+//   { ret: 0, errcode: 0, errmsg: "", message_id: "<svr id>" }
+// 失败：抛异常或返回非成功对象（中台按 §1.7 分类后落 given_up）。
+// 中台对媒体行**不自动重试**：一次调用 = 一次尝试。
+// 需要时，适配器可以在本函数内部对「发送」子步骤做有限重试；上传子步骤绝不重试
+//（否则会重复上传同一张图并触发风控）。
+export async function sendMedia({
+  baseUrl, token,        // 同 sendMessage
+  to,                    // 收件人 userId（个人号自聊即账号 userId）
+  filePath,              // 已通过中台预检的本地绝对路径（白名单目录内）
+  text,                  // 正文，MVP 通常为 ""（不带 caption）
+  contextToken,          // 可选；空串 = 裸发
+  mime,                  // 探测出的 content-type（或空串，由适配器自行路由）
+  kind,                  // 'image' | 'file' | 'video'；MVP 只发 'image'
+  timeoutMs,             // hub.json.media.timeoutMs（媒体专用，默认 90000），不与 sendTimeoutMs 混用
+}) {}
+```
+
+中台侧的硬口径：
+
+- **上传/发送不拆开**：只有一个 `sendMedia` 导出，中台不接触媒体线上形状。
+- **`timeoutMs` 用媒体的**：`hub.json.media.timeoutMs`（默认 90s），`sendTimeoutMs`（默认 15s）只用于文本。
+- **成功判口径与文本一致**：`ret`/`errcode` 缺省或 0 且 `message_id`/`msg_id`/`svr_id` 之一非空；否则不算 `delivered`。
+- **路径不进日志**：中台只记 `mediaName`（basename）/`mediaBytes`/`mediaKind`。
+
+预检参数（**只在 `commands.json.media`**，见 `docs/configuration.md` §1.3/§1.4）：`allowDirs`（realpath 白名单）、`maxBytes`、`allowedExt`。单条消息**固定只发 1 项媒体**（不是配置项）。校验规则见 `docs/protocol.md` §1.5。
+
+### 1.5 可选导出 `downloadMedia`（入站媒体）
+
+```js
+// 把 item_list 里的一条媒体项下载 + 解密并落盘到 destDir。
+// 成功：{ path, mime, bytes, kind }；path 必须是落在 destDir 之下的真实文件（中台会再 realpath 校验）。
+export async function downloadMedia({
+  baseUrl, token,        // 同上
+  item,                  // item_list 的原始元素（含 image_item/media/aeskey 等线上字段）
+  destDir,               // 落盘目录（中台保证存在，例如 <media.dir>/inbound）
+  fileName,              // 建议文件名（如 `<safeMid>.jpg`）；只是建议，适配器可自行命名
+  timeoutMs,             // hub.json.media.timeoutMs
+}) {}
+```
+
+中台侧的硬口径（详见 `docs/protocol.md` §3.9）：
+
+- **返回值要能过白名单**：`path` 的 realpath 必须落在 `destDir` 之下，否则 `media_path_escape`；不要返回符号链接或目录外路径。
+- **失败直接用异常表示**即可，中台按 `media_download_failed`（超时/异常）、`media_too_large`、`media_bad_ext` 分类；下载失败**不重试**。
+- **只拿 `item`**：中台不接触媒体线上字段，也不会把 `item` 写盘/写日志。
+- **MVP 只处理图片**（`kind: 'image'`）；语音/文件/视频不会被调用。
+
+不导出 `downloadMedia` 时，含图片的入站消息会走 `download_failed(reason:"media_unsupported")` 终态（不重试、重启后不补分发），**纯文本路径完全不受影响**。
+
+### 1.6 能力探测与降级
+
+中台在 `ensureApi()` 里只做 `typeof` 探测，不改三个必需导出的硬性要求：
+
+```js
+api.canSendMedia = typeof api.sendMedia === 'function';   // 出站媒体能力
+// 入站下载能力在使用点直接 typeof api.downloadMedia === 'function' 判定（不另存字段）
+```
+
+| 缺什么 | 中台行为 |
+|---|---|
+| `sendMedia` | 媒体出站行 `given_up(reason:"media_unsupported")`；不崩、不重试、不消耗重试预算与媒体配额 |
+| `downloadMedia` | 含图片的入站消息 `download_failed(reason:"media_unsupported")` + P2 提示 |
+| 三个必需导出之一 | 启动即 `config_error api_module_load_failed`（与今天一致） |
+
+### 1.7 媒体失败分类（只决定 `given_up` 的 `reason`，不决定重试）
+
+| reason | 什么时候 |
+|---|---|
+| `media_unsupported` | 适配器未导出 `sendMedia`（调用前判定） |
+| `media_not_allowed` | 路径不在 `media.allowDirs` 白名单内、含 `..`、不是绝对路径、符号链接逃逸，或 UNC/设备路径（中台预检；规则见 `docs/protocol.md` §1.5） |
+| `media_not_found` | 文件不存在 / 无法 `stat` |
+| `media_too_large` | 超过 `media.maxBytes` |
+| `media_bad_ext` | 扩展名不在 `media.allowedExt` |
+| `media_upload_failed` | 适配器抛错/返回失败且带上传阶段标记（`err.phase='upload'`，或错误文本含 `upload`/`getuploadurl`/`cdn`） |
+| `media_upload_timeout` | 同上且是超时 |
+| `media_timeout` | 发送阶段超时（无上传标记） |
+| `auth_invalid` | `errcode === -14` |
+| `config_error` | `err.hubReason === 'config_error'`（适配器模块加载失败） |
+| `send_rejected` | 其余非成功（ret/errcode 非 0、缺 message_id 等） |
+
+另有三个**队列级** reason 不来自适配器：`media_too_many`（`media.length > 1`，MVP 硬规则）、`media_text_too_long`（媒体行 `body` 超 `maxCharsPerMessage`，不拆段）、`media_stale`（进程在发送中崩溃，恢复时无法确认是否已发出，因此不重发）。
+
+**所有媒体出站失败都写 `given_up`**（不写 `failed`/`throttled` 退避）；成功写 `delivered`（带 `messageId`）。唯一的 `throttled` 是风控口径的 `media_quota` / `media_min_interval`（见 `docs/protocol.md` §1.5）。
 
 ## 2. 账号文件
 
@@ -116,6 +207,16 @@ export async function getUpdates() {
   return { ret: 0, msgs: [], get_updates_buf: '' };
 }
 ```
+
+要本地验证出站媒体，再补一个可选导出（放在同一文件即可，不导出也不影响启动）：
+
+```js
+export async function sendMedia({ filePath, kind }) {
+  return { ret: 0, errcode: 0, errmsg: '', message_id: `local-media-${Date.now()}` };
+}
+```
+
+`commands.json.media.allowDirs` 必须包含你用它测的那个目录，否则中台预检就把它判 `media_not_allowed`（不会调用 `sendMedia`）。
 
 ## 4. 信任锚点与路径校验
 

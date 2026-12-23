@@ -85,10 +85,10 @@ watchdog.mjs （每 30s 一轮，独立于 Orca）
 ## 4. 入站链路
 
 1. `getUpdates` 长轮询（`pollTimeoutMs`，默认 35s）以 `inbound-state.json.getUpdatesBuf` 为不透明游标。
-2. 每批消息做固定 9 项校验：`message id → 非 bot 回显 → message_state ∈ {0,2} → 非群 → from_user_id === 账号 userId → to_user_id（默认仅观测）→ 有文本 → 长度 ≤ maxInboundChars → 幂等`。
+2. 每批消息做固定 9 项校验：`message id → 非 bot 回显 → message_state ∈ {0,2} → 非群 → from_user_id === 账号 userId → to_user_id（默认仅观测）→ 有文本或图片 → 长度 ≤ maxInboundChars（仅文本）→ 幂等`。
 3. 启动/停机后的第一轮若命中 baseline 判据（state 缺失/损坏、mode 非 live、停机超过 `maxGapMs`、`forceBaseline`），进入 **baseline**：只把历史消息写进 `inbox-archive.jsonl`（预览截断，不执行），达到 `maxBaselineRounds`/`maxBaselineMessages` 任一上限则进入 `blocked` 人工闸（P0 告警，不自动解除）。
 4. baseline 干净清空后转 `live`；积压条数 >0 且 `dispatchMode:"live"` 且 `notifyArchivedOnBaseline:true` 时，经 outbox 发一条 P1 提示（仅条数与时间范围）。
-5. `live` 阶段：消息先写 `inbox.jsonl`（`received`），再串行分发（同一时间一个分发）： 
+5. `live` 阶段：消息先写 `inbox.jsonl`（`received`）；**命中指令前缀**的走本地指令路由（§7，不 spawn、0 token），其余再串行分发（同一时间一个分发）：
    - 写临时正文文件（`BODY_DIR/body-<id>.txt`）；
    - 调 `orca orchestration send --from <handle> --to bot:<name> --chat <guid> --subject ... --body-file ... --json`；
    - 成功写 `dispatched`，失败写 `dispatch_failed`（不自动重试，避免重复执行）；`dispatching` 无终态就崩溃的，重启后记 `inbound_dispatch_unknown` + P0，不自动重投。
@@ -106,6 +106,9 @@ watchdog.mjs （每 30s 一轮，独立于 Orca）
 | `inbox.jsonl` | 中台 | 入站执行队列（live 行含原文 `text`） | append-only |
 | `inbox-archive.jsonl` | 中台 | baseline/只读归档（只有 `textPreview≤200`） | 永不执行 |
 | `inbound-state.json` | 中台 | 轮询游标 + 入站 mode/错误 | 包含游标，视为半敏感 |
+| `commands.json` | 人（部署侧） | 指令表（开关/别名/白名单） | 不进仓库；读不到 = 指令未启用 |
+| `reminders.json` | 中台（单写者） | 提醒表（pending/fired） | 不进仓库；整文件原子写 |
+| `<media.dir>/inbound/*` | 中台（下载落盘） | 入站图片 | 不进仓库；按 `retainDays`/`retainMaxBytes` 清理；日志只记 basename |
 | `watchdog-state.json` / `watchdog-log.jsonl` | 看门狗 | 重启计数、兜底告警冷却、动作审计 | |
 | `supervisor-log.jsonl` | supervisor | 每轮快照与动作 | 512KB 时轮转为 `.1` |
 
@@ -119,3 +122,67 @@ watchdog.mjs （每 30s 一轮，独立于 Orca）
 - 分发中断（`dispatching` 无终态）不自动重试——宁可漏一次，也不重复执行。
 - 日志与告警不含 token / typing_ticket / context_token / from_user_id / to_user_id / 账号 userId。
 - 入站分发必须带合法 `term_<uuid>` 句柄和合法 GUID chatId；缺失则 fail-closed（`no_handle` / `no_chat`）。
+- **指令命中绝不 spawn、绝不投会话**（0 token）：`received → executing → executed|executed_failed`，崩溃恢复落 `executed_unknown` 且不重跑。
+- **命令表在代码里固定**（`{发,状态,发图,提醒}`）：`commands.json` 只能开关/改名/调参，不能注入新命令。
+- **媒体出站 hub 侧不重试**，失败一律 `given_up(media_*)`；媒体路径不进状态行/日志/inbox（只 basename + bytes + kind）。
+- **A2（pi 扩展）不是认证边界**（`event.source` 恒为 `rpc`）；硬认证只在 A1。详见 `docs/security.md` §5.1。
+
+## 7. A1：指令路由（本机执行，0 token）
+
+入站消息在 `handleLiveBatch` 里过完身份校验后，先做一次**纯字符串前缀解析**（`commands.mjs` 的 `parseCommand`）：
+
+```
+原文 ─┬─ 首字符不是 "/" / 也不是配置的 "@触发词 "（或是带图片附件的 caption） → 原分发路径
+      │                                              （received → dispatching → dispatched）
+      └─ 命中触发前缀 → 命中/疑似指令：
+            received(带 command/commandId) → executing → executed | executed_failed
+            （未启用 / 未知命令 / 解析失败同样进 executing → executed_failed + 回用法）
+```
+
+> **兼容性**：只要 `commands.json` 存在且可解析，`/` 开头的**纯文本**就不再进 bot（未启用/未知命令也拦下并回用法，
+> id 被消耗）；想恢复旧行为就把 `commands.json` 改名/删掉（**只在启动时读一次，改完要重启中台**）。带图片的 caption 例外，一律走原分发路径。
+> 详见 `docs/configuration.md` §1.4「兼容性」。
+
+- **不进 `dispatchToBot`**：不 spawn `orca orchestration send`、不投会话、不调模型 = **0 token**；也没有 20 秒兜底回执（`scheduleAck` 只在分发成功分支被调）。
+- 命中后由 `wechat-hub.mjs` 的 `COMMAND_HANDLERS` 本地执行，四种：
+  - `/发 <文字>`：入队一条 outbox（`origin:"gateway"`、`ref:"inbound:<mid>"`、`type:"reply"`、`level:"P1"`），走既有出站状态机真的发到微信；
+  - `/状态`：只读快照（outbox/入站/提醒计数与状态枚举，无路径、无 id），回一条 P2；
+  - `/发图 <路径>`：先过 `validateSendPath`（realpath 白名单 + 扩展名 + 大小），不通过**不入 outbox**，直接 `executed_failed(media_*)` + 用法；通过则入队一条带 `media` 的回复行，交给出站媒体链路；
+  - `/提醒 <时间> <事项>`：`parseRemindTime` 解析成绝对时刻后写 `reminders.json`（`pending`）；`tick()` 每轮扫到期项 → 入队 outbox（`ref:"reminder:<id>"`）→ 标 `fired`。**定时器全在中台侧，不依赖 Orca 活着**。
+- 未启用/未知命令/参数解析失败 → `executed_failed` + 用法回复；`acl.denyWhenBusy` 时写类命令被拒（回「忙，稍后再试」），只读 `/状态` 不受限。
+- 失败与中断：任何下载/执行失败都不重试整条；`received+command` 与 `executing` 在重启时落 `executed_unknown`（P0，不重跑）。
+- 细节见 `docs/protocol.md` §3.10、配置见 `docs/configuration.md` §1.4/§1.5。
+
+## 8. A2：pi 扩展（Orca chat 侧拦截，0 token）
+
+`examples/pi-extension/wechat-commands.ts` 注册 pi 的 `input` 事件。判定全部通过时它**自己**完成入队并
+`return { action: "handled" }`，pi 因此**不启动 run**——`get_state.messageCount` 不增，**0 token、不联网、不调模型**。
+
+判定顺序（任何一步不通过都 `continue`，即「正常进模型」，绝不吞消息）：
+
+1. 会话空闲（`event.streamingBehavior === undefined`）；
+2. 暂停文件不存在；
+3. 原文去 BOM/零宽/前导空白后非空；
+4. 首字符是 `/` 或配置的 `<trigger> `（整词 + 空白，大小写不敏感）；
+5. 不以注入头开头（`──── From:` / `[Orca:` / `[Your MEMORY`）；
+6. `ctx.cwd` 在 `WECHAT_HUB_EXT_BOT_DIRS` 白名单内（为空 = 扩展不生效）；
+7. 只认 `/发 <非空文本>`（长度 ≤ `WECHAT_HUB_EXT_MAX_TEXT`）；
+8. 正文写进 `os.tmpdir()` 的**独占临时文件**（`wx` 创建、`0o600`）成功，且 `WECHAT_HUB_EXT_SEND_PS1` 存在；
+9. `spawn wechat-send.ps1 -Origin gateway -Level P1 -Project 微信 -Title 直达 -BodyFile <临时文件> -Ref pi-ext:<sha8> -DedupeKey wechat-pi-ext:<sha8>` 成功（exit 0、未超时）。
+
+要点：
+
+- **正文一律走 `-BodyFile`**：正文**不进 argv**（PowerShell 会把 `-Origin`、`--help` 这类正文当开关）。临时文件用后即删，成功/失败/超时都删。
+- **fail-open**：任一门槛不过、脚本失败/超时、`ctx.ui.notify` 抛错都 `continue`。
+- **日志只写 stderr**，只含长度与 `sha8` 短哈希，不落正文；另有一个 `cfgSrc: "file" | "env"` 字段，只说这次配置是不是从配置文件补的（不含路径）。
+- A2 只做 `/发`（MVP）；`/发图`、`/提醒`、贴图属二期。**A2 不构成认证边界**（唯一详述：`docs/security.md` §5.1）。
+- 安装/灰度/一键回滚：`examples/pi-extension/README.md`；环境变量：`docs/configuration.md` §7。
+
+### 8.1 配置来源（env > 配置文件 > 默认值）
+
+扩展的配置有两个来源、同一套键，优先级：**进程环境变量（非空） > 配置文件同名键 > 内置默认值**。
+配置文件是 `wechat-commands.json`，**每个 `input` 事件现读、无缓存**——写/改文件下一条消息即生效、删文件即停用，
+所以**不用重启 Orca** 也能灰度（Orca 在跑时新设的 User 级 env 进不了已在运行的 pi 子进程）。
+
+查找顺序、schema（camelCase / ENV 名两种写法）、读取规则（不存在 / JSON 错 / 未知键 / `botDirs` 用 `;` 分隔）
+**唯一详述在 `docs/configuration.md` §7 与 §7.1**；灰度和回滚步骤在 `examples/pi-extension/README.md`。

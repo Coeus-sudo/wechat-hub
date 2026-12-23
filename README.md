@@ -12,7 +12,10 @@
 - **分级限流 + 去重 + 重试**：P0/P1/P2 三档配额、突发保护、30 分钟去重窗口、指数退避、超长自动分段、失败 `given_up`。
 - **入站长轮询**：`getUpdates` 游标持久化、首次接管/停机后的 **baseline 只归档不执行**、九项身份校验、崩溃恢复、回执 `context_token → typing_ticket → 裸发`。
 - **慢回复自动回执**：转交后 20 秒内没有收到回复，中台自动补一句「收到，正在处理，稍后回你。」（带 5 分钟限流）。
+- **本机指令（A1，0 token）**：微信里发 `/发 <文字>`、`/状态`、`/发图 <白名单内路径>`、`/提醒 <时间> <事项>`，中台**本机执行**——不 spawn Orca、不投会话、不调模型；命中指令的消息根本不进 bot。开关/别名/白名单在部署侧 `commands.json`（不进仓库），命令表在代码里固定。**注意行为变化**：`commands.json` 存在时，`/` 开头的**纯文本**一律按指令处理（未启用/未知命令也拦下并回用法，不再进 bot；带图片的 caption 不受影响）——想恢复旧行为就把 `commands.json` 改名或删掉并**重启中台**（它只在启动时读一次），详见 [docs/configuration.md](docs/configuration.md) §1.4「兼容性」。
+- **图片收发**：入站图片下载到 `<media.dir>/inbound/` 并把绝对路径写进分派正文（bot 用 `read` 工具看）；出站图片只允许 `media.allowDirs` realpath 白名单内的文件，hub 侧**不自动重试**（失败即 `given_up(media_*)`）。语音/文件/视频仍不支持。
 - **人机分流（可选）**：一个名为「微信总机」的 bot，按规则决定自己答、转交别的 bot、还是只回一句；`wechat-ask.ps1` 让其他会话把「想发到主人手机的话」交给总机裁定，而不是绕过闸门直发。
+- **Orca chat 里 0 token 直达（A2，可选）**：`examples/pi-extension/` 在 pi 的 `input` 事件层拦下 `/发 <文字>`，直接入队并发 `handled`，**不启动 run、不进模型**（`messageCount` 不变）。它**不是认证边界**（见 [docs/security.md](docs/security.md) §5.1）。
 - **守护**：`watchdog.mjs` 监控中台心跳并自动拉起（Orca 重启后也能恢复）；`hub-supervisor.ps1` 在 Windows 登录后守护看门狗（只在 Orca 已就绪时补进程，**从不主动拉起 Orca**，所以关掉 Orca 就真的关了）；支持 `watchdog.pause` / `supervisor.pause` 安全维护。
 - **隐私默认值**：日志/状态里不落 token、typing_ticket、context_token、from_user_id 等原值；正文临时文件启动清扫；所有告警文案只含字段名/长度/条数。
 - **零 npm 依赖**：中台核心、看门狗、执行脚本都只用 Node 内置模块和 Windows PowerShell 5.1。
@@ -129,6 +132,8 @@ node wechat-hub.mjs
 | `WECHAT_HUB_ACCOUNT_DIR` | 账号目录信任锚（默认 `<repo>/accounts`） |
 | `ORCA_BIN` | Orca CLI 可执行文件（覆盖 `hub.json.orcaBin`） |
 | `WECHAT_HUB_BODY_DIR` | 入站正文临时目录（默认 `<repo>/tmp/wechat-inbound`） |
+| `WECHAT_HUB_MEDIA_DIR` | 媒体根目录（覆盖 `hub.json.media.dir`，默认 `<repo>/tmp/wechat-media`） |
+| `WECHAT_HUB_EXT_*` | 可选 A2 pi 扩展（`BOT_DIRS` 为空即不生效，见 configuration §7） |
 | `WECHAT_HUB_TEST_STUB=1` | 仅测试用：允许加载桩适配器（生产不要设） |
 | `WECHAT_HUB_WORKTREE` / `WECHAT_HUB_TERMINAL_TITLE` | 看门狗拉起中台时用的 Orca 工作区 / 窗口标题 |
 | `MAILBOX_DIRECT_*` | 可选的 `mailbox-direct.mjs`（见下） |
@@ -146,7 +151,9 @@ powershell -ExecutionPolicy Bypass -File .\deploy\install-startup.ps1
 - 维护前先建暂停文件：`watchdog.pause` / `supervisor.pause`，改完删除。
 - 操作与排障详见 [docs/deployment-orca-windows.md](docs/deployment-orca-windows.md)。
 
-### 可选组件：`mailbox-direct.mjs`
+### 可选组件：`mailbox-direct.mjs`（只保留兼容）
+
+> **已被 `examples/pi-extension/wechat-commands.ts` 取代**：旧路是 tail pi 会话 jsonl（消息已进过模型，省不了 token），新路在 `input` 事件层拦截（0 token）。**两套触发词不要同时启用**。
 
 一个 Orca 专用旁路：tail 指定会话的 pi jsonl，遇到以 `MAILBOX_DIRECT_TRIGGER`（默认 `@owner`）开头的用户消息，就把正文经 `wechat-send.ps1 -Origin gateway` 入队。必须设置 `MAILBOX_DIRECT_SESSION_ID`（或 `MAILBOX_DIRECT_NATIVE_ID`）才会启用；不配置时直接记一条 `not_configured` 退出。细节见 [docs/configuration.md](docs/configuration.md#可选mailbox-direct)。
 
@@ -157,6 +164,8 @@ powershell -ExecutionPolicy Bypass -File .\deploy\install-startup.ps1
 - **信任锚点**：`apiJsPath` 必须等于 `WECHAT_HUB_API_JS` 的真实路径；`accountFile` 必须落在 `WECHAT_HUB_ACCOUNT_DIR` 下，避免配置被改后读取任意文件或加载任意模块。
 - **凭据不落盘**：日志、状态、告警里不出现 token / typing_ticket / context_token / from_user_id / 账号 userId 原值；`inbox.jsonl` 的 live 行会含消息原文（需要你自己限制目录权限与轮转）。
 - **原文临时文件**：`BODY_DIR` 下的 `body-*.txt` 在启动时全量清扫、转发结束即删。
+- **指令与媒体**：命中指令只做「入队一条消息 / 写提醒表 / 读快照」；`/发图` 只能发 `media.allowDirs` 里的图片（realpath 白名单 + 扩展名 + 大小，条数固定 1）。媒体路径只出现在出站首行与分派正文临时文件里；`inbox.jsonl` 只记 `{kind, count}`（**连 basename 都不记**），`hub-log.jsonl` 与下载失败审计行只有 basename + bytes + kind。
+- **A2 不是认证边界**：`event.source` 恒为 `rpc`，`orca agent send` 能伪造原始文本；需要认证或读本机文件的能力只在 A1（唯一详述：[docs/security.md](docs/security.md) §5.1）。
 
 完整威胁模型与运维建议（含日志轮转、`blocked` 人工闸、`given_up` 处理）见 **[docs/security.md](docs/security.md)** 与 [docs/protocol.md](docs/protocol.md)。
 
@@ -166,7 +175,10 @@ powershell -ExecutionPolicy Bypass -File .\deploy\install-startup.ps1
 npm test
 ```
 
-测试不联网、不需要真实凭据、不需要 Orca；会在系统临时目录里建桩适配器与假账号，覆盖配置校验、出队 dry-run、状态读取、信任锚点失败、看门狗健康判定、PowerShell 脚本与 Windows 部署脚本。
+测试不联网、不需要真实凭据、不需要 Orca；会在系统临时目录里建桩适配器与假账号。`npm test` 依次跑
+`tests/smoke.mjs`（配置/信任锚/出队/看门狗/脚本）、`tests/smoke-inbound.mjs`（入站分发 e2e + 回执）、
+`tests/smoke-media.mjs`（媒体出站 + 入站图片）、`tests/smoke-commands.mjs`（指令/提醒/崩溃恢复/`.gitignore`）。
+另有 `npm run test:ext`（A2 pi 扩展自测：纯逻辑 + 一条 `pi --mode rpc` 的 0-token 端到端；本机没有 `pi` 时打印 SKIP 并退出 0）。
 
 ## 目录
 

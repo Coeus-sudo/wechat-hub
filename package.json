@@ -25,6 +25,7 @@
   "scripts": {
     "start": "node wechat-hub.mjs",
     "status": "node wechat-hub.mjs status",
-    "test": "node tests/smoke.mjs"
+    "test": "node tests/smoke.mjs && node tests/smoke-inbound.mjs && node tests/smoke-media.mjs && node tests/smoke-commands.mjs",
+    "test:ext": "node examples/pi-extension/test-ext.mjs"
   }
 }

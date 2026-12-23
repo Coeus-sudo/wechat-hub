@@ -25,6 +25,7 @@
 | `lib.mjs` | **纯逻辑**（不依赖 pi，`node` 可直接 import）：配置读取、去 BOM/零宽、前缀门槛、注入前缀排除、cwd 白名单、`/发` 解析、发送 argv，以及正文临时文件的建立/删除（`writeBodyFile` / `removeBodyFile`） |
 | `test-ext.mjs` | 自测：纯逻辑用例 + 一条 `pi --mode rpc` 的 0-token `handled` 端到端（无 `pi` 则打印 `SKIP` 并 exit 0） |
 | `README.md` | 本文件：判定顺序 / 配置 / 安装 / 灰度 / 回滚 / 验证 / 残余风险 |
+| `wechat-commands.json`（**可选，部署侧生成，不进仓库**） | 可选配置文件（env 的替代/补充，用于「不能重启 Orca」的场景）。默认放在本目录；格式与优先级见「配置文件方式」 |
 
 ## 判定顺序（任何一步不通过都 `continue`，绝不吞消息）
 
@@ -50,10 +51,14 @@
 > **`event.source` 不能用**：Orca 的 chat 走 pi 的 RPC 模式，`event.source` **恒为 `"rpc"`**，
 > 人打字、`orca agent send` 投递、扩展注入在事件里看起来一样。所以本扩展**不构成认证边界**。
 
-## 配置（全部环境变量；都有安全默认值）
+## 配置
+
+两个来源，**同一个键集合**：进程环境变量（优先级高）与配置文件（补 env 没给的键）。
+都有安全默认值；键名、默认值见下表。
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
+| `WECHAT_HUB_EXT_CONFIG` | 空 | 配置文件路径（**env-only**，配置文件里不认这个键）。设了就以它为准且不再回退；设了但文件不存在 → 空配置 + 一条告警。不设则按下面的顺序找 `wechat-commands.json`。 |
 | `WECHAT_HUB_EXT_BOT_DIRS` | 空 | **必填**。允许生效的 bot 主目录白名单，多个用 `;` 分隔（Windows 建议只用 `;`；posix 也可用 `:`）。**为空 = 扩展整体不生效**（灰度先只给一个目录）。目录可以是 bot 主目录（`<bot-cwd>`），也可以是它的子目录（如 `<bot-cwd>/.pi`）。 |
 | `WECHAT_HUB_EXT_SEND_PS1` | 扩展同目录的 `wechat-send.ps1` | 中台入队脚本的绝对路径（部署时按实际填，如 `<repo>/wechat-send.ps1`）。不存在则一律 `continue`。 |
 | `WECHAT_HUB_EXT_PAUSE_FILE` | 扩展同目录的 `wechat-commands.pause` | **暂停文件**路径。文件存在 → 所有指令直接 `continue`（不卸载扩展也能一步停用）。 |
@@ -86,6 +91,73 @@ PowerShell 会把「形如参数名的正文」当成开关：`-Body -Origin` �
 
 正文本身因此**不进 argv**（argv 里只有参数名、脚本路径、临时文件名和 `sha8` 短哈希）。
 
+## 配置文件方式（推荐用于不能重启 Orca 的场景）
+
+**问题**：Orca 已经在跑的时候，新设的 User 级环境变量**不会**进到已经在跑的 pi 子进程里 —— 必须重启 Orca。
+而灰度常常不能重启。
+
+**解法**：配置也支持**文件**。扩展**每次 `input` 都重新找文件、重新读**，所以：
+
+- 写文件 → **下一条消息立刻生效**（不用重启）；
+- 改文件 → 立刻生效；
+- 删文件 → 立刻停用（回到「未配置 → 扩展不生效 → 全部 `continue`」）。
+
+### 找哪个文件（第一个存在的就用）
+
+| 顺序 | 路径 | 说明 |
+|---|---|---|
+| ① | `WECHAT_HUB_EXT_CONFIG` 指定的路径 | 环境变量，**设了就以它为准**：存在则用；设了但不存在 → 空配置 + 一条 stderr 告警，**不再**往下找。 |
+| ② | `<扩展文件所在目录>/wechat-commands.json` | 即装扩展时复制的那个目录（本机通常是 `~/.pi/agent/extensions/`）。**灰度写这里**。 |
+| ③ | `<pi agent dir>/wechat-commands.json` | `<pi agent dir>` = `PI_CODING_AGENT_DIR` 环境变量，未设则 `<home>/.pi/agent`。与同目录的 `session-compact.json` 习惯一致。 |
+
+`②` 与 `③` 都不存在 → 空配置（扩展不生效，不告警）。
+
+### 文件格式
+
+JSON 对象。键可写成**短 camelCase**（`botDirs` …）或**环境变量名**（`WECHAT_HUB_EXT_BOT_DIRS` …），
+同一个键两种都写了 → **camelCase 优先**。
+
+```json
+{
+  "botDirs": "<bot-cwd>;<bot-cwd2>",
+  "sendPs1": "<repo>/wechat-send.ps1",
+  "pauseFile": "~/.pi/agent/extensions/wechat-commands.pause",
+  "trigger": "@<trigger>",
+  "maxText": 4000,
+  "timeoutMs": 15000
+}
+```
+
+- `botDirs` 是**一个字符串**，多个目录用 `;` 分隔（不支持 JSON 数组）。
+- `maxText` / `timeoutMs` 可写数字或数字字符串；其它键只接受字符串。
+- **未知键 / 类型不对 / 数字键给了非数字** → 每个只写一行 stderr 告警并忽略该键，不影响其它键、也不抛。
+- 文件 JSON 语法错误 → 一行告警 + 按空配置处理（fail-open，不抛、不吞消息）。
+- 文件不存在 → 空配置，**不告警**（那是正常状态）。
+- 路径请按本机实际填；仓库里的示例一律用 `<...>` 占位。
+
+### 优先级（一定要记住这一条）
+
+```
+进程环境变量（非空）  >  配置文件同名键  >  内置默认值
+```
+
+即：`WECHAT_HUB_EXT_BOT_DIRS` 有值就以 env 为准，文件里那个 `botDirs` 被忽略；env 为空/未设时才用文件值。
+（配置文件里同一个键的 camelCase 与 ENV_NAME 两种写法之间：camelCase 优先。）
+
+### 与暂停文件（pauseFile）的关系
+
+- **配置文件**控制「扩展到哪儿生效、用什么参数」；**pauseFile** 是「立刻停用开关」。
+- 灰度最省事的组合：配置文件里写好 `botDirs`/`sendPs1`（② 路径），再用
+  `touch <pauseFile>` / 删掉 `<pauseFile>` 做**秒级开关**，两边都不用重启。
+- 想彻底回滚：删掉配置文件（或删 `WECHAT_HUB_EXT_BOT_DIRS`）+ 删扩展文件，见「一键回滚」。
+
+### 不能重启 Orca 时的推荐落地顺序
+
+1. 把 `wechat-commands.ts` + `lib.mjs` 复制进 `<扩展文件所在目录>`；
+2. 在**同一目录**写 `wechat-commands.json`（② 路径），`botDirs` 只给一个灰度 bot；
+3. **重启对应的 bot chat**（扩展要重启才会被加载；配置本身不需要重启）；
+4. 之后调参/停用全靠改文件 + pauseFile，不再需要重启。
+
 ## 安装（本机侧执行）
 
 1. 把**两个**文件复制到 pi 的全局扩展目录（不要装 `test-ext.mjs`）：
@@ -96,12 +168,21 @@ PowerShell 会把「形如参数名的正文」当成开关：`-Body -Origin` �
    Copy-Item <repo>\examples\pi-extension\lib.mjs            "$env:USERPROFILE\.pi\agent\extensions\"
    ```
 
-2. 设环境变量（Orca 启动前生效）：
+2. 配置。**两种方式任选**，优先级 env > 配置文件：
 
-   ```powershell
-   [Environment]::SetEnvironmentVariable('WECHAT_HUB_EXT_BOT_DIRS', '<bot-cwd>', 'User')
-   [Environment]::SetEnvironmentVariable('WECHAT_HUB_EXT_SEND_PS1', '<repo>\wechat-send.ps1', 'User')
-   ```
+   - **推荐（Orca 已在跑、不能重启时）**：在扩展同目录写 `wechat-commands.json`：
+     ```json
+     {
+       "botDirs": "<bot-cwd>",
+       "sendPs1": "<repo>/wechat-send.ps1"
+     }
+     ```
+     细节见上面「配置文件方式」。
+   - 或者设环境变量（**必须在 Orca 启动前**生效，改完要重启 Orca）：
+     ```powershell
+     [Environment]::SetEnvironmentVariable('WECHAT_HUB_EXT_BOT_DIRS', '<bot-cwd>', 'User')
+     [Environment]::SetEnvironmentVariable('WECHAT_HUB_EXT_SEND_PS1', '<repo>\wechat-send.ps1', 'User')
+     ```
 
 3. 重启对应的 bot chat（或重启 Orca），让扩展被重新发现。
 
@@ -110,7 +191,8 @@ PowerShell 会把「形如参数名的正文」当成开关：`-Body -Origin` �
 
 ## 灰度
 
-1. `WECHAT_HUB_EXT_BOT_DIRS` **只给一个** bot 主目录（`<bot-cwd>` 的真实路径），不要一次全给。
+1. `botDirs`（env `WECHAT_HUB_EXT_BOT_DIRS` 或配置文件里的 `botDirs`）**只给一个** bot 主目录
+   （`<bot-cwd>` 的真实路径），不要一次全给。Orca 不能重启时用配置文件（每次 input 现读，改完即生效）。
 2. 在该 bot 的 chat 里发一条 `/发 灰度测试`，然后检查：
    - 扩展日志（stderr）出现 `{"event":"enqueued",…}`；
    - 会话 `get_state` 的 `messageCount` **没有增加**（本目录「0-token 验证」）；
@@ -124,11 +206,15 @@ PowerShell 会把「形如参数名的正文」当成开关：`-Body -Origin` �
 回滚 = **删文件 + 改 env**，不留任何状态：
 
 ```powershell
-Remove-Item "$env:USERPROFILE\.pi\agent\extensions\wechat-commands.ts" -Force -ErrorAction SilentlyContinue
-Remove-Item "$env:USERPROFILE\.pi\agent\extensions\lib.mjs"            -Force -ErrorAction SilentlyContinue
+Remove-Item "$env:USERPROFILE\.pi\agent\extensions\wechat-commands.ts"   -Force -ErrorAction SilentlyContinue
+Remove-Item "$env:USERPROFILE\.pi\agent\extensions\lib.mjs"              -Force -ErrorAction SilentlyContinue
+Remove-Item "$env:USERPROFILE\.pi\agent\extensions\wechat-commands.json" -Force -ErrorAction SilentlyContinue
 [Environment]::SetEnvironmentVariable('WECHAT_HUB_EXT_BOT_DIRS', $null, 'User')
 # 然后重启对应 bot chat / Orca
 ```
+
+> 删掉 `wechat-commands.json` 本身就已经让扩展「读到空配置 → 全部 continue」（下一条消息立即生效，不用重启）；
+> 删扩展文件是为了彻底卸载。
 
 **更快的临时停用（不重启）**：在暂停文件路径 `WECHAT_HUB_EXT_PAUSE_FILE`（默认扩展同目录的
 `wechat-commands.pause`）建个空文件即可；删掉文件立刻恢复。

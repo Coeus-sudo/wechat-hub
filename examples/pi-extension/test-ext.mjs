@@ -57,10 +57,14 @@ const BOT = path.join(TMP_ROOT, 'bot-cwd')       // 「白名单内的 bot 主�
 const OUTSIDE = path.join(TMP_ROOT, 'other-cwd') // 白名单外
 fs.mkdirSync(BOT, { recursive: true })
 fs.mkdirSync(OUTSIDE, { recursive: true })
+// 隔离「真实 home」：配置文件查找的第 ③ 个候选是 <pi agent dir>/wechat-commands.json，
+// 测试里一律把 PI_CODING_AGENT_DIR 指到临时目录，绝不读到本机 ~/.pi/agent 的配置。
+const PI_AGENT_DIR = path.join(TMP_ROOT, 'pi-agent')
+const ENV_BASE = { PI_CODING_AGENT_DIR: PI_AGENT_DIR }
 
 // 用「空环境 + here=HERE」造一份基准配置，再按用例覆盖（不读本机私有 env）
 function cfg(over) {
-  const base = lib.loadConfig({}, { here: HERE, platform: process.platform })
+  const base = lib.loadConfig({ ...ENV_BASE }, { here: HERE, platform: process.platform })
   return Object.assign(base, { botDirs: [BOT] }, over || {})
 }
 
@@ -173,16 +177,16 @@ t('loadConfig 默认值', () => {
 })
 
 t('loadConfig 覆盖与异常', () => {
-  const a = lib.loadConfig({ WECHAT_HUB_EXT_BOT_DIRS: 'a;b' }, { here: HERE, platform: 'win32' })
+  const a = lib.loadConfig({ ...ENV_BASE, WECHAT_HUB_EXT_BOT_DIRS: 'a;b' }, { here: HERE, platform: 'win32' })
   eq('botDirs 用 ; 分隔', a.botDirs, ['a', 'b'])
-  const b = lib.loadConfig({ WECHAT_HUB_EXT_BOT_DIRS: 'C:\\<bot>\\x' }, { here: HERE, platform: 'win32' })
+  const b = lib.loadConfig({ ...ENV_BASE, WECHAT_HUB_EXT_BOT_DIRS: 'C:\\<bot>\\x' }, { here: HERE, platform: 'win32' })
   eq('win32 单个盘符路径不被 : 拆坏', b.botDirs, ['C:\\<bot>\\x'])
-  const c = lib.loadConfig({ WECHAT_HUB_EXT_BOT_DIRS: '/a:/b' }, { here: HERE, platform: 'linux' })
+  const c = lib.loadConfig({ ...ENV_BASE, WECHAT_HUB_EXT_BOT_DIRS: '/a:/b' }, { here: HERE, platform: 'linux' })
   eq('posix 用 : 分隔', c.botDirs, ['/a', '/b'])
-  eq('maxText 非数字 → 默认', lib.loadConfig({ WECHAT_HUB_EXT_MAX_TEXT: 'abc' }).maxText, 4000)
-  eq('maxText 超上限 → 夹住', lib.loadConfig({ WECHAT_HUB_EXT_MAX_TEXT: '999999' }).maxText, lib.MAX_TEXT_CAP)
-  eq('timeoutMs 过小 → 夹住', lib.loadConfig({ WECHAT_HUB_EXT_TIMEOUT_MS: '10' }).timeoutMs, lib.TIMEOUT_MIN)
-  eq('trigger 去空白', lib.loadConfig({ WECHAT_HUB_EXT_TRIGGER: '  @x  ' }).trigger, '@x')
+  eq('maxText 非数字 → 默认', lib.loadConfig({ ...ENV_BASE, WECHAT_HUB_EXT_MAX_TEXT: 'abc' }).maxText, 4000)
+  eq('maxText 超上限 → 夹住', lib.loadConfig({ ...ENV_BASE, WECHAT_HUB_EXT_MAX_TEXT: '999999' }).maxText, lib.MAX_TEXT_CAP)
+  eq('timeoutMs 过小 → 夹住', lib.loadConfig({ ...ENV_BASE, WECHAT_HUB_EXT_TIMEOUT_MS: '10' }).timeoutMs, lib.TIMEOUT_MIN)
+  eq('trigger 去空白', lib.loadConfig({ ...ENV_BASE, WECHAT_HUB_EXT_TRIGGER: '  @x  ' }).trigger, '@x')
 })
 
 t('isPaused 暂停文件', () => {
@@ -221,7 +225,7 @@ t('stripPreamble（注入前缀纯函数）', () => {
 })
 
 t('buildSendArgv / dedupeHash / -BodyFile', () => {
-  const c = lib.loadConfig({ WECHAT_HUB_EXT_SEND_PS1: 'X:/scripts/wechat-send.ps1' }, { here: HERE, platform: 'win32' })
+  const c = lib.loadConfig({ ...ENV_BASE, WECHAT_HUB_EXT_SEND_PS1: 'X:/scripts/wechat-send.ps1' }, { here: HERE, platform: 'win32' })
   // 正文永远走临时文件，不进 argv
   const bodyFile = lib.writeBodyFile('你好')
   try {
@@ -262,7 +266,7 @@ t('正：正文以 -Origin 开头也能发（走 -BodyFile，不撞 PowerShell �
   const v = lib.classify('/发 -Origin gateway', BOT, cfg())
   eq('classify 命中', v && v.action, 'send')
   eq('正文原样保留', v && v.text, '-Origin gateway')
-  const c = lib.loadConfig({ WECHAT_HUB_EXT_SEND_PS1: 'X:/scripts/wechat-send.ps1' }, { here: HERE, platform: 'win32' })
+  const c = lib.loadConfig({ ...ENV_BASE, WECHAT_HUB_EXT_SEND_PS1: 'X:/scripts/wechat-send.ps1' }, { here: HERE, platform: 'win32' })
   const bodyFile = lib.writeBodyFile(v.text)
   try {
     const a = lib.buildSendArgv(c, v.text, { cwd: BOT, now: 1, bodyFile })
@@ -279,6 +283,234 @@ t('正：正文以 -Origin 开头也能发（走 -BodyFile，不撞 PowerShell �
   const v3 = lib.classify('/发 --help', BOT, cfg())
   eq('正：--help 开头', v3 && v3.text, '--help')
 })
+
+// ---------------------------------------------------------------- ① 配置文件回退（env > 文件，文件三处候选）
+let cfgSeq = 0
+function cfgDir() {
+  const d = path.join(TMP_ROOT, 'cfg', `case-${++cfgSeq}`)
+  fs.mkdirSync(d, { recursive: true })
+  return d
+}
+function writeCfg(dir, body) {
+  const f = path.join(dir, lib.CONFIG_FILE_NAME)
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(f, typeof body === 'string' ? body : JSON.stringify(body, null, 2), 'utf8')
+  return f
+}
+function collector() {
+  const list = []
+  return { list, onWarn: (x) => list.push(x) }
+}
+
+t('配置文件：文件里的键生效（camelCase 写法）', () => {
+  const d = cfgDir()
+  const f = writeCfg(d, { botDirs: BOT, sendPs1: 'X:/scripts/s.ps1', maxText: 3000, trigger: '@trig' })
+  const w = collector()
+  const c = lib.loadConfig({ ...ENV_BASE }, { here: d, platform: 'win32', onWarn: w.onWarn })
+  eq('camel botDirs 生效', c.botDirs, [BOT])
+  eq('camel sendPs1 生效', c.sendPs1, 'X:/scripts/s.ps1')
+  eq('camel maxText 生效', c.maxText, 3000)
+  eq('camel trigger 生效', c.trigger, '@trig')
+  eq('configFile = 扩展目录下的文件', c.configFile, f)
+  eq('configFileExists', c.configFileExists, true)
+  eq('未写的键回落默认', c.timeoutMs, 15000)
+  eq('无告警', w.list.length, 0)
+  // 配置真的能驱动判定（这是灰度的关键：不用 env 也能 handled）
+  eq('文件配置下 /发 命中', lib.classify('@trig /发 hi', BOT, c).action, 'send')
+})
+
+t('配置文件：ENV_NAME 写法也认', () => {
+  const d = cfgDir()
+  writeCfg(d, { WECHAT_HUB_EXT_BOT_DIRS: BOT, WECHAT_HUB_EXT_MAX_TEXT: '2500' })
+  const w = collector()
+  const c = lib.loadConfig({ ...ENV_BASE }, { here: d, platform: 'win32', onWarn: w.onWarn })
+  eq('ENV_NAME botDirs 生效', c.botDirs, [BOT])
+  eq('ENV_NAME maxText 生效', c.maxText, 2500)
+  eq('无告警', w.list.length, 0)
+})
+
+t('配置文件：env 覆盖文件同名键', () => {
+  const d = cfgDir()
+  writeCfg(d, { botDirs: BOT, maxText: 3000, trigger: '@from-file' })
+  const c = lib.loadConfig(
+    { ...ENV_BASE, WECHAT_HUB_EXT_BOT_DIRS: 'X:/env-bot', WECHAT_HUB_EXT_MAX_TEXT: '1234' },
+    { here: d, platform: 'win32' },
+  )
+  eq('env botDirs 胜', c.botDirs, ['X:/env-bot'])
+  eq('env maxText 胜', c.maxText, 1234)
+  eq('文件里没被 env 覆盖的键仍生效', c.trigger, '@from-file')
+  // env 为空/空白 = 视为未设 → 用文件值
+  const c2 = lib.loadConfig({ ...ENV_BASE, WECHAT_HUB_EXT_BOT_DIRS: '   ' }, { here: d, platform: 'win32' })
+  eq('空 env 不屏蔽文件', c2.botDirs, [BOT])
+})
+
+t('配置文件：同一键两种写法都写 → camelCase 优先（两种顺序都测）', () => {
+  const d1 = cfgDir()
+  writeCfg(d1, '{\n  "maxText": 3000,\n  "WECHAT_HUB_EXT_MAX_TEXT": 2000\n}')
+  eq('camel 在前 → camel 胜', lib.loadConfig({ ...ENV_BASE }, { here: d1 }).maxText, 3000)
+  const d2 = cfgDir()
+  writeCfg(d2, '{\n  "WECHAT_HUB_EXT_MAX_TEXT": 2000,\n  "maxText": 3000\n}')
+  eq('camel 在后 → camel 胜', lib.loadConfig({ ...ENV_BASE }, { here: d2 }).maxText, 3000)
+})
+
+t('配置文件：文件不存在 = 空配置（扩展不生效）', () => {
+  const d = cfgDir() // 不放文件
+  const w = collector()
+  const c = lib.loadConfig({ ...ENV_BASE }, { here: d, platform: 'win32', onWarn: w.onWarn })
+  eq('botDirs 为空', c.botDirs, [])
+  eq('configFileExists=false', c.configFileExists, false)
+  eq('文件不存在不告警（非显式路径）', w.list.length, 0)
+  cont('无配置 → 不生效', lib.classify('/发 hi', BOT, c), 'no_whitelist')
+})
+
+t('配置文件：JSON 语法错误 → 不崩、按空配置、告警一行', () => {
+  const d = cfgDir()
+  writeCfg(d, '{ "botDirs": "x", ') // 故意坏掉
+  const w = collector()
+  let c = null
+  let threw = false
+  try {
+    c = lib.loadConfig({ ...ENV_BASE }, { here: d, platform: 'win32', onWarn: w.onWarn })
+  } catch {
+    threw = true
+  }
+  eq('不抛', threw, false)
+  eq('按空配置', c && c.botDirs, [])
+  eq('告警 1 条', w.list.length, 1)
+  eq('告警原因 json_parse_failed', w.list[0].reason, 'json_parse_failed')
+  cont('仍 continue（fail-open）', lib.classify('/发 hi', BOT, c), 'no_whitelist')
+  // 默认告警出口（直接写 stderr）也必须不抛
+  let threw2 = false
+  try {
+    lib.loadConfig({ ...ENV_BASE }, { here: d, platform: 'win32' })
+  } catch {
+    threw2 = true
+  }
+  eq('默认告警出口不抛', threw2, false)
+})
+
+t('配置文件：未知键 / 类型不对 → 告警忽略，其它键照用', () => {
+  const d = cfgDir()
+  writeCfg(d, {
+    botDirs: BOT,
+    nope: 'x',
+    WECHAT_HUB_EXT_NOPE: 1,
+    sendPs1: 123, // 字符串键给了数字
+    trigger: null,
+    maxText: 'abc', // 数字键给了非数字
+  })
+  const w = collector()
+  const c = lib.loadConfig({ ...ENV_BASE }, { here: d, platform: 'win32', onWarn: w.onWarn })
+  eq('合法键照用', c.botDirs, [BOT])
+  eq('sendPs1 非法 → 回落默认', c.sendPs1, path.join(d, 'wechat-send.ps1'))
+  eq('trigger 非法 → 空', c.trigger, '')
+  eq('maxText 非法 → 默认', c.maxText, 4000)
+  eq('每个非法键一条告警（5 条：2 个未知键 + 3 个类型/值错）', w.list.length, 5)
+  const reasons = w.list.map((x) => x.reason).sort()
+  eq('告警原因集合', reasons, ['bad_type:number', 'bad_type:object', 'bad_value', 'unknown_key', 'unknown_key'])
+})
+
+t('配置文件：WECHAT_HUB_EXT_CONFIG 指向别处 → 以它为准，且不回退', () => {
+  const hereDir = cfgDir()
+  writeCfg(hereDir, { botDirs: 'X:/from-here' }) // 候选 ②：扩展目录
+  const otherDir = cfgDir()
+  const other = writeCfg(otherDir, { botDirs: 'X:/from-explicit' })
+  const c = lib.loadConfig({ ...ENV_BASE, WECHAT_HUB_EXT_CONFIG: other }, { here: hereDir })
+  eq('显式路径胜', c.botDirs, ['X:/from-explicit'])
+  eq('configFile = 显式路径', c.configFile, other)
+  eq('configExplicit', c.configExplicit, true)
+  // 显式路径不存在 → 空配置 + 告警，不再回退到候选 ②/③
+  const w = collector()
+  const missing = path.join(otherDir, 'nope.json')
+  const c2 = lib.loadConfig(
+    { ...ENV_BASE, WECHAT_HUB_EXT_CONFIG: missing },
+    { here: hereDir, onWarn: w.onWarn },
+  )
+  eq('显式缺失 → 空配置（不回退）', c2.botDirs, [])
+  eq('显式缺失 → configFileExists=false', c2.configFileExists, false)
+  eq('显式缺失 → 告警 1 条', w.list.length, 1)
+  eq('显式缺失 → 原因 config_file_missing', w.list[0].reason, 'config_file_missing')
+})
+
+t('配置文件查找顺序：② 扩展目录 > ③ pi agent 目录', () => {
+  // 纯函数层面先断言候选顺序
+  const d = cfgDir()
+  const agent = cfgDir()
+  const cands = lib.configCandidates({ PI_CODING_AGENT_DIR: agent }, d)
+  eq('候选顺序', cands, {
+    candidates: [path.join(d, lib.CONFIG_FILE_NAME), path.join(agent, lib.CONFIG_FILE_NAME)],
+    explicit: false,
+  })
+  // ③ 默认值来自 <home>/.pi/agent（只断言路径形状，不读真实 home）
+  const candsHome = lib.configCandidates({}, d)
+  eq('第 ③ 个候选 = <home>/.pi/agent/wechat-commands.json', candsHome.candidates[1], path.join(os.homedir(), '.pi', 'agent', lib.CONFIG_FILE_NAME))
+  // 两边都有 → 用 ②
+  writeCfg(d, { botDirs: 'X:/from-ext-dir' })
+  writeCfg(agent, { botDirs: 'X:/from-agent-dir' })
+  const c = lib.loadConfig({ PI_CODING_AGENT_DIR: agent }, { here: d })
+  eq('② 扩展目录胜', c.botDirs, ['X:/from-ext-dir'])
+  eq('configFile = ② 的路径', c.configFile, path.join(d, lib.CONFIG_FILE_NAME))
+})
+
+t('配置文件查找顺序：② 不存在时回退 ③ pi agent 目录（PI_CODING_AGENT_DIR 已隔离，不碰真实 home）', () => {
+  const d = cfgDir() // ② 不存在
+  const agent = cfgDir()
+  const agentFile = writeCfg(agent, { botDirs: 'X:/from-agent-dir', maxText: 1500 })
+  const c = lib.loadConfig({ PI_CODING_AGENT_DIR: agent }, { here: d })
+  eq('③ pi agent 目录生效', c.botDirs, ['X:/from-agent-dir'])
+  eq('③ 的 maxText 生效', c.maxText, 1500)
+  eq('configFile = ③ 的路径', c.configFile, agentFile)
+  eq('configFileExists', c.configFileExists, true)
+  // 删掉即停用（每次 input 现读，不缓存）
+  fs.unlinkSync(agentFile)
+  const c2 = lib.loadConfig({ PI_CODING_AGENT_DIR: agent }, { here: d })
+  eq('删文件后立刻不生效', c2.botDirs, [])
+  // 改文件即生效（不重启）
+  writeCfg(agent, { botDirs: 'X:/changed', maxText: 999 })
+  const c3 = lib.loadConfig({ PI_CODING_AGENT_DIR: agent }, { here: d })
+  eq('改文件后立刻生效', c3.botDirs, ['X:/changed'])
+  eq('改文件后 maxText 生效', c3.maxText, 999)
+})
+
+t('配置文件：pauseFile 从文件来 + isPaused 串联', () => {
+  const d = cfgDir()
+  const pause = path.join(d, 'pause.flag')
+  writeCfg(d, { botDirs: BOT, pauseFile: pause })
+  const c = lib.loadConfig({ ...ENV_BASE }, { here: d, platform: 'win32' })
+  eq('pauseFile 来自文件', c.pauseFile, pause)
+  eq('未暂停', lib.isPaused(c.pauseFile), false)
+  fs.writeFileSync(pause, '')
+  eq('建文件后暂停', lib.isPaused(c.pauseFile), true)
+  cont('暂停生效 → continue', lib.classify('/发 hi', BOT, { ...c, paused: lib.isPaused(c.pauseFile) }), 'paused')
+  fs.unlinkSync(pause)
+})
+
+t('配置文件：botDirs 支持 ; 分隔的多目录', () => {
+  const d = cfgDir()
+  writeCfg(d, { botDirs: `X:/a;X:/b` })
+  const c = lib.loadConfig({ ...ENV_BASE }, { here: d, platform: 'win32' })
+  eq('两个目录', c.botDirs, ['X:/a', 'X:/b'])
+})
+
+// 端到端断言（env / 配置文件两个 phase 共用同一份清单）
+function assertE2E(tag, r) {
+  const p = r.passed || {}
+  check(`${tag}: prompt data.disposition === "handled"`, p.handled === true, r.hasResponses || r.reason)
+  check(`${tag}: 正文以 -Origin 开头的 prompt 也是 handled`, p.handledArgLikeBody === true, r.hasResponses || r.reason)
+  check(`${tag}: 随后 get_state.messageCount === 0`, p.messageCountZero === true, r.hasResponses || r.reason)
+  check(`${tag}: ctx.ui.notify 打过「不走模型」短提示`, p.notify === true)
+  check(`${tag}: 发送脚本（no-op 桩）被调用两次`, p.stubCalls === true)
+  check(`${tag}: 桩收到的 argv 含 -BodyFile`, p.stubBodyFileFlag === true)
+  check(`${tag}: 桩收到的 argv 不含 -Body（正文不进 argv）`, p.stubNoBodyFlag === true)
+  check(`${tag}: -BodyFile 指向的文件内容 = 正文`, p.stubBodyContents === true)
+  check(`${tag}: -BodyFile 文件在 spawn 时真实存在`, p.stubBodyFileExisted === true)
+  check(`${tag}: 桩收到的 argv 含 -Origin gateway`, p.stubOrigin === true)
+  check(`${tag}: 桩收到的 argv 含 -Ref pi-ext:<sha8>`, p.stubRef === true)
+  check(`${tag}: 桩收到的 argv 含 -DedupeKey wechat-pi-ext:<sha8>`, p.stubDedupeKey === true)
+  check(`${tag}: 正文临时文件用完即删（桩读到时存在，现在不存在）`, p.bodyFileCleaned === true)
+  check(`${tag}: os.tmpdir() 无新增正文临时文件残留`, p.noLeftoverBodyTmp === true, r.records)
+  check(`${tag}: 扩展日志 cfgSrc=${r.expectedCfgSrc}`, p.cfgSrcMatch === true)
+}
 
 // ---------------------------------------------------------------- ② 端到端（pi RPC，0 token）
 // os.tmpdir() 里本扩展的正文临时文件清单（断言用后无残留）
@@ -306,7 +538,7 @@ function piVersion() {
   }
 }
 
-function runE2E() {
+function runE2E(phase = 'env') {
   return new Promise((resolve) => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wechat-hub-ext-e2e-'))
     const argvFile = path.join(tmp, 'stub-argv.json')
@@ -345,12 +577,43 @@ function runE2E() {
 
     const env = { ...process.env }
     for (const k of Object.keys(env)) if (k.startsWith('WECHAT_HUB_EXT_')) delete env[k]
-    env.WECHAT_HUB_EXT_BOT_DIRS = tmp                                  // cwd 白名单 = 临时 bot 目录
-    env.WECHAT_HUB_EXT_PAUSE_FILE = path.join(tmp, 'wechat-commands.pause') // 不存在 → 不暂停
-    env.WECHAT_HUB_EXT_SEND_PS1 = stub                                 // 发送脚本 → no-op 桩
-    env.WECHAT_HUB_EXT_SEND_CMD = process.execPath                     // 用 node 跑桩（跨平台/可自测）
-    env.WECHAT_HUB_EXT_TEST_ARGV_FILE = argvFile
-    env.WECHAT_HUB_EXT_TRIGGER = ''                                    // 只测 `/发`
+    env.WECHAT_HUB_EXT_TEST_ARGV_FILE = argvFile // 只给桩用，不是扩展配置键
+    env.PI_CODING_AGENT_DIR = path.join(tmp, 'pi-agent') // 隔离真实 home（第 ③ 个候选）
+    if (phase === 'file') {
+      // 第二种配置来源：**一个 WECHAT_HUB_EXT_* 都不设**，只放一个 wechat-commands.json
+      // 在「扩展所在目录」（= 本临时目录），验证「配置文件和 env 一样能跑通、无需重启」。
+      try {
+        fs.writeFileSync(
+          path.join(tmp, lib.CONFIG_FILE_NAME),
+          JSON.stringify(
+            {
+              botDirs: tmp, // 白名单 = 临时 bot 目录（= pi 的 cwd）
+              sendPs1: stub,
+              sendCmd: process.execPath,
+              pauseFile: path.join(tmp, 'wechat-commands.pause'), // 不存在 → 不暂停
+              trigger: '',
+            },
+            null,
+            2,
+          ),
+          'utf8',
+        )
+      } catch (e) {
+        result.reason = `config_fixture_error: ${e && e.message}`
+        try {
+          fs.rmSync(tmp, { recursive: true, force: true })
+        } catch {
+          /* ignore */
+        }
+        return resolve(result)
+      }
+    } else {
+      env.WECHAT_HUB_EXT_BOT_DIRS = tmp                                  // cwd 白名单 = 临时 bot 目录
+      env.WECHAT_HUB_EXT_PAUSE_FILE = path.join(tmp, 'wechat-commands.pause') // 不存在 → 不暂停
+      env.WECHAT_HUB_EXT_SEND_PS1 = stub                                 // 发送脚本 → no-op 桩
+      env.WECHAT_HUB_EXT_SEND_CMD = process.execPath                     // 用 node 跑桩（跨平台/可自测）
+      env.WECHAT_HUB_EXT_TRIGGER = ''                                    // 只测 `/发`
+    }
 
     // 命令行全 ASCII（扩展已复制进无空格临时目录），故 shell 形式不会遇到引号问题；
     // 中文只走 stdin 的 UTF-8 JSONL
@@ -361,6 +624,7 @@ function runE2E() {
 
     let buf = ''
     let stderrTail = ''
+    let stderrAll = ''
     let responses = {}
     let notifySeen = false
     let settled = false
@@ -420,7 +684,13 @@ function runE2E() {
         // 正文临时文件：桩读到过 → 已被删；且 os.tmpdir() 里没有新增残留
         bodyFileCleaned: records.length === 2 && records.every((r) => !!r.bodyFile && !fs.existsSync(r.bodyFile)),
         noLeftoverBodyTmp: leftover.length === 0,
+        // 扩展日志里的 cfgSrc 应等于本 phase（env → 'env'，配置文件 → 'file'），
+        // 证明「配置文件真的能替代环境变量把扩展跑起来」
+        cfgSrcMatch:
+          (stderrAll.match(/"cfgSrc":"(?:env|file)"/g) || []).length === 2 &&
+          (stderrAll.match(/"cfgSrc":"(?:env|file)"/g) || []).every((m) => m.includes(`"${phase}"`)),
       }
+      result.expectedCfgSrc = phase
       result.records = records.map((r) => ({ args: r.argv, body: r.body, bodyFile: r.bodyFile }))
       try {
         fs.rmSync(tmp, { recursive: true, force: true })
@@ -470,8 +740,9 @@ function runE2E() {
       maybeDone()
     })
     child.stderr.on('data', (b) => {
-      const s = String(b)
-      if (stderrTail.length < 2000) stderrTail += s
+      const t = String(b)
+      if (stderrTail.length < 2000) stderrTail += t
+      if (stderrAll.length < 20000) stderrAll += t
     })
     child.on('error', (e) => finalize(`spawn_error: ${e && e.message}`))
     child.on('close', () => {
@@ -507,25 +778,13 @@ async function main() {
     e2eSkipped = true
     console.log('[test-ext] SKIP: 本机找不到 `pi`（端到端 0-token 断言跳过；纯逻辑用例已跑）')
   } else {
-    const r = await runE2E()
-    const p = (r.passed || {})
-    check('E2E: prompt data.disposition === "handled"', p.handled === true, r.hasResponses || r.reason)
-    check('E2E: 正文以 -Origin 开头的 prompt 也是 handled', p.handledArgLikeBody === true, r.hasResponses || r.reason)
-    check('E2E: 随后 get_state.messageCount === 0', p.messageCountZero === true, r.hasResponses || r.reason)
-    check('E2E: ctx.ui.notify 打过「不走模型」短提示', p.notify === true)
-    check('E2E: 发送脚本（no-op 桩）被调用两次', p.stubCalls === true)
-    check('E2E: 桩收到的 argv 含 -BodyFile', p.stubBodyFileFlag === true)
-    check('E2E: 桩收到的 argv 不含 -Body（正文不进 argv）', p.stubNoBodyFlag === true)
-    check('E2E: -BodyFile 指向的文件内容 = 正文', p.stubBodyContents === true)
-    check('E2E: -BodyFile 文件在 spawn 时真实存在', p.stubBodyFileExisted === true)
-    check('E2E: 桩收到的 argv 含 -Origin gateway', p.stubOrigin === true)
-    check('E2E: 桩收到的 argv 含 -Ref pi-ext:<sha8>', p.stubRef === true)
-    check('E2E: 桩收到的 argv 含 -DedupeKey wechat-pi-ext:<sha8>', p.stubDedupeKey === true)
-    check('E2E: 正文临时文件用完即删（桩读到时存在，现在不存在）', p.bodyFileCleaned === true)
-    check('E2E: os.tmpdir() 无新增正文临时文件残留', p.noLeftoverBodyTmp === true, r.records)
-    if (r.reason) console.log(`[test-ext] E2E 备注：${r.reason}`)
-    if (r.stderrTail) console.log(`[test-ext] E2E pi stderr 尾部（仅供排查）：\n${r.stderrTail}`)
-    console.log(`[test-ext] pi ${ver} 端到端已执行（RPC，0 token，桩发送脚本，未联网/未调模型）`)
+    for (const phase of ['env', 'file']) {
+      const r = await runE2E(phase)
+      assertE2E(phase === 'env' ? 'E2E(env)' : 'E2E(配置文件)', r)
+      if (r.reason) console.log(`[test-ext] ${phase} 备注：${r.reason}`)
+      if (r.stderrTail) console.log(`[test-ext] ${phase} pi stderr 尾部（仅供排查）：\n${r.stderrTail}`)
+    }
+    console.log(`[test-ext] pi ${ver} 端到端已执行 2 段：env 配置 + 配置文件（RPC，0 token，桩发送脚本，未联网/未调模型）`)
   }
 
   console.log(`\n[test-ext] 通过 ${passed}，失败 ${failed}${e2eSkipped ? '（端到端 SKIP）' : ''}`)

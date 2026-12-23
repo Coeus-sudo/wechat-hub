@@ -136,6 +136,8 @@ export default function (pi: any) {
         reason: r.reason || '',
         sha8: r.sha8 || '',
         chars: verdict.chars,
+        // 灰度排查用：本次配置是从配置文件补的，还是纯 env（不落任何路径/正文）
+        cfgSrc: cfg.configFileExists ? 'file' : 'env',
       })
       if (!r.ok) return { action: 'continue' }
 

@@ -168,6 +168,35 @@ watchdog.mjs （每 30s 一轮，独立于 Orca）
 
 - **正文一律走 `-BodyFile`**：正文**不进 argv**（PowerShell 会把 `-Origin`、`--help` 这类正文当开关）。临时文件用后即删，成功/失败/超时都删。
 - **fail-open**：任一门槛不过、脚本失败/超时、`ctx.ui.notify` 抛错都 `continue`。
-- **日志只写 stderr**，只含长度与 `sha8` 短哈希，不落正文。
+- **日志只写 stderr**，只含长度与 `sha8` 短哈希，不落正文；另有一个 `cfgSrc: "file" | "env"` 字段，只说这次配置是不是从配置文件补的（不含路径）。
 - A2 只做 `/发`（MVP）；`/发图`、`/提醒`、贴图属二期。A2 不构成认证边界（见 `docs/security.md` §5.1）。
 - 安装/灰度/一键回滚：`examples/pi-extension/README.md`；环境变量：`docs/configuration.md` §7。
+
+### 8.1 配置来源（env > 配置文件 > 默认值）
+
+扩展的配置有两个来源、**同一套键**：进程环境变量（`WECHAT_HUB_EXT_*`，优先级最高）与配置文件
+（`wechat-commands.json`，只补环境变量没给的键）。生效顺序：
+
+```
+进程环境变量（非空）  >  配置文件同名键  >  内置默认值
+```
+
+配置文件查找顺序（第一个「读到」的为准；**每个 `input` 事件都重新找、重新读**）：
+
+1. `WECHAT_HUB_EXT_CONFIG` 指定的路径——**设了就以它为准**：存在则用；设了但文件不存在 → 空配置 + 一条 stderr 告警，**不再**往下找；
+2. `<扩展文件所在目录>/wechat-commands.json`（灰度写这里）；
+3. `<pi agent dir>/wechat-commands.json`，其中 `<pi agent dir>` = `PI_CODING_AGENT_DIR`（未设则 `~/.pi/agent`）。
+
+**为什么需要配置文件**：Orca 已经在跑的时候，新设的 User 级环境变量**进不了已在运行的 pi 子进程**——要重启 Orca 才生效，
+而灰度常常不能重启。配置文件是每次 `input` 现读、**无缓存**，所以：写/改文件 → 下一条消息立刻生效；删文件 → 立刻停用
+（回到「未配置 → 扩展不生效 → 全部 `continue`」）。
+
+**读取规则**（全部 fail-open，绝不抛、绝不吞消息）：
+
+- 文件不存在 = 空配置（不告警，正常状态）；
+- JSON 语法错 = 一行告警 + 按空配置处理；
+- 未知键 / 类型不对 / 数字键给了非数字 = 每个一行告警并忽略该键，不影响其它键；
+- 键名 `camelCase` 或 `WECHAT_HUB_EXT_*` 都认，同一键两种写法都写了 → `camelCase` 优先；
+- `botDirs` 是**一个字符串**（多个目录用 `;` 分隔），不是 JSON 数组。
+
+文件 schema、示例与灰度/回滚步骤见 `docs/configuration.md` §7 与 `examples/pi-extension/README.md`。

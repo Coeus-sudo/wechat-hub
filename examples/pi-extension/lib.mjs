@@ -148,27 +148,210 @@ export function stripPreamble(text) {
 }
 
 // ---------------------------------------------------------------- 配置
+//
+// 两个来源，同一个键集合：
+//   1) 进程环境变量（WECHAT_HUB_EXT_*）—— 优先级最高
+//   2) 配置文件（JSON）—— 只补「环境变量没给」的键
+// 为什么要配置文件：Orca 已在运行时，新设的 User 级环境变量要重启 Orca 才会进到 pi 子进程；
+// 而配置文件是**每次 input 现读**的 —— 写进去立刻生效，删掉即停用，不用重启。
+//
+// 配置文件查找顺序（第一个「读到」的用，每个 input 都重新找/重新读）：
+//   1) 环境变量 WECHAT_HUB_EXT_CONFIG 指定的路径 —— 设了就以它为准：
+//      存在则用；设了但不存在 → 空配置 + 一条 stderr 告警，**不再**往下找。
+//   2) <扩展文件所在目录>/wechat-commands.json
+//   3) <pi agent dir>/wechat-commands.json，其中 pi agent dir =
+//      process.env.PI_CODING_AGENT_DIR || <home>/.pi/agent
+//      （与同目录 session-compact.json 的习惯对齐；Orca 会给 pi 设 PI_CODING_AGENT_DIR）
+//
+// 优先级细则：
+//   * env 非空 > 文件里同名键；env 为空/未设 → 用文件值。
+//   * 文件里同一键既写了 ENV_NAME 又写了 camelCase → **camelCase 优先**。
+//   * 文件不存在 = 空配置（回到「未配置 → 扩展不生效 → continue」）。
+//   * 文件 JSON 语法错误 = 告警 + 按空配置处理（fail-open，不抛、不影响 handled）。
+//   * 未知键 / 类型不对 / 数字键给了非数字 → 每个只写一行 stderr 告警并忽略该键。
 
-// 环境变量 → 配置对象。全部有安全默认值；任何异常都退化成「更保守」的取值。
+export const CONFIG_FILE_NAME = 'wechat-commands.json'
+
+// camelCase 键 ↔ 环境变量名（一一对应，配置文件两种写法都认）
+export const KEY_MAP = Object.freeze({
+  trigger: 'WECHAT_HUB_EXT_TRIGGER',
+  botDirs: 'WECHAT_HUB_EXT_BOT_DIRS',
+  sendPs1: 'WECHAT_HUB_EXT_SEND_PS1',
+  pauseFile: 'WECHAT_HUB_EXT_PAUSE_FILE',
+  sendCmd: 'WECHAT_HUB_EXT_SEND_CMD',
+  maxText: 'WECHAT_HUB_EXT_MAX_TEXT',
+  timeoutMs: 'WECHAT_HUB_EXT_TIMEOUT_MS',
+})
+
+const ENV_TO_KEY = Object.freeze(
+  Object.fromEntries(Object.entries(KEY_MAP).map(([k, v]) => [v, k])),
+)
+
+// 数字类键：值必须是数字或数字字符串（其它一律告警 + 忽略）
+const NUMERIC_KEYS = new Set(['maxText', 'timeoutMs'])
+
+// 默认告警出口：**一行 stderr**（不落正文、不抛）
+function defaultWarn(w) {
+  try {
+    process.stderr.write(
+      `[wechat-commands] config: ignored ${w && w.key ? `key=${w.key}` : 'file'} (${(w && w.reason) || 'invalid'})` +
+        `${w && w.file ? ` file=${w.file}` : ''}\n`,
+    )
+  } catch {
+    /* ignore */
+  }
+}
+
+// 读配置文件。永不抛：返回 { values, warnings, file, existed, failed, ok }
+//   values —— 已归一成 camelCase 的原始值（string|number），未做范围夹取
+//   warnings —— [{ key, reason }]，由调用方写 stderr
+//   existed —— 文件被成功读到（= 这是一个「存在的配置文件」，查找顺序到此为止）
+//   failed  —— 文件存在但读失败（权限等）：调用方也应就此停下并告警
+// 不缓存的另一个原因：灰度时要「改文件立即生效」。
+export function readConfigFile(file) {
+  const out = { values: {}, warnings: [], file: String(file || ''), existed: false, failed: false, ok: false }
+  if (!out.file) return out
+  let raw
+  try {
+    raw = fs.readFileSync(out.file, 'utf8')
+    out.existed = true
+  } catch (e) {
+    // 不存在 = 空配置（不告警，继续找下一个候选）；其它读错（权限等）告警一行
+    if (!e || e.code !== 'ENOENT') {
+      out.failed = true
+      out.warnings.push({ key: '', reason: `read_failed${e && e.code ? ':' + e.code : ''}` })
+    }
+    return out
+  }
+  let obj
+  try {
+    obj = JSON.parse(String(raw).replace(/^\uFEFF/, ''))
+  } catch {
+    out.warnings.push({ key: '', reason: 'json_parse_failed' })
+    return out
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    out.warnings.push({ key: '', reason: 'not_a_json_object' })
+    return out
+  }
+  out.ok = true
+  const sources = {}
+  for (const rawKey of Object.keys(obj)) {
+    const k = String(rawKey)
+    // 键归一：camelCase 或 ENV_NAME 都认
+    const camel = KEY_MAP[k] ? k : ENV_TO_KEY[k] || ''
+    if (!camel) {
+      out.warnings.push({ key: k, reason: 'unknown_key' })
+      continue
+    }
+    const v = obj[rawKey]
+    const t = typeof v
+    if (NUMERIC_KEYS.has(camel)) {
+      // 数字键：接受 number 与「数字字符串」，其它一律告警忽略
+      if (t !== 'string' && t !== 'number') {
+        out.warnings.push({ key: k, reason: `bad_type:${t}` })
+        continue
+      }
+      const n = Number(String(v).trim())
+      if (String(v).trim() === '' || !Number.isFinite(n)) {
+        out.warnings.push({ key: k, reason: 'bad_value' })
+        continue
+      }
+    } else if (t !== 'string') {
+      // 字符串键（路径 / 目录列表 / 触发词…）：只接受字符串
+      out.warnings.push({ key: k, reason: `bad_type:${t}` })
+      continue
+    }
+    // 同一键两种写法都写了 → camelCase 优先（先记 camel，后来的 ENV_NAME 不覆盖）
+    const prev = sources[camel]
+    if (prev === 'camel' && k !== camel) continue
+    out.values[camel] = v
+    sources[camel] = k === camel ? 'camel' : 'env'
+  }
+  return out
+}
+
+// pi agent 目录：与同目录习惯保持一致（Orca 会给 pi 子进程设 PI_CODING_AGENT_DIR）
+export function piAgentDir(env = process.env) {
+  const e = env || {}
+  const v = str(e.PI_CODING_AGENT_DIR).trim()
+  if (v) return v
+  try {
+    return path.join(os.homedir(), '.pi', 'agent')
+  } catch {
+    return ''
+  }
+}
+
+// 配置文件候选路径（按优先级）。纯函数，便于断言「查找顺序」。
+//   { candidates, explicit }
+//   explicit=true → 环境变量给了 WECHAT_HUB_EXT_CONFIG，只用它，不再回退
+export function configCandidates(env = process.env, here = '') {
+  const e = env || {}
+  const explicitPath = str(e.WECHAT_HUB_EXT_CONFIG).trim()
+  if (explicitPath) return { candidates: [explicitPath], explicit: true }
+  const out = []
+  if (here) out.push(path.join(here, CONFIG_FILE_NAME)) // ② 扩展文件所在目录
+  const agentDir = piAgentDir(e) // ③ pi agent 目录
+  if (agentDir) out.push(path.join(agentDir, CONFIG_FILE_NAME))
+  return { candidates: out, explicit: false }
+}
+
+// 环境变量 + 配置文件 → 配置对象。全部有安全默认值；任何异常都退化成「更保守」的取值。
 export function loadConfig(env = process.env, opts = {}) {
   const e = env || {}
   const platform = opts.platform || process.platform
-  const here = str(opts.here) // 扩展所在目录；决定 sendPs1 / pauseFile 的默认落点
-  const triggerRaw = str(e.WECHAT_HUB_EXT_TRIGGER).trim()
+  const here = str(opts.here) // 扩展所在目录；决定 sendPs1 / pauseFile / 配置文件的默认落点
+  const onWarn = typeof opts.onWarn === 'function' ? opts.onWarn : defaultWarn
+
+  // 按候选顺序找「第一个存在的」配置文件；读到（或读失败）就停
+  const { candidates, explicit } = configCandidates(e, here)
+  let cfgFile = ''
+  let fromFile = { values: {}, warnings: [], existed: false, failed: false }
+  for (const cand of candidates) {
+    const r = readConfigFile(cand)
+    if (r.existed || r.failed) {
+      cfgFile = cand
+      fromFile = r
+      break
+    }
+  }
+  for (const w of fromFile.warnings || []) onWarn({ ...w, file: cfgFile })
+  if (!cfgFile && explicit) {
+    // 显式指定了路径却不存在：按空配置处理并告警一次（不再回退到别的候选）
+    onWarn({ key: '', reason: 'config_file_missing', file: candidates[0] || '' })
+  }
+
+  // 单个键取值：env（非空）> 文件 > 空
+  const pick = (key) => {
+    const envRaw = str(e[KEY_MAP[key]]).trim()
+    if (envRaw) return envRaw
+    if (Object.prototype.hasOwnProperty.call(fromFile.values || {}, key)) return fromFile.values[key]
+    return ''
+  }
+
+  const triggerRaw = str(pick('trigger')).trim()
+  const sendPs1Raw = str(pick('sendPs1')).trim()
+  const pauseFileRaw = str(pick('pauseFile')).trim()
+
   return {
     // 触发词：**默认空 = 只认 `/` 前缀**（公开仓库不放任何具体触发词，且不与 mailbox-direct 撞车）。
     // 设置后大小写不敏感，必须是「整词 + 空白」形态（`@trig /发 …`）。
     trigger: triggerRaw,
     // bot 主目录白名单：为空 = 扩展整体不生效（fail-open）。
-    botDirs: splitDirList(e.WECHAT_HUB_EXT_BOT_DIRS, platform),
+    botDirs: splitDirList(str(pick('botDirs')), platform),
     // 发送脚本：默认扩展同目录的 wechat-send.ps1（部署时按实际路径覆盖）。
-    sendPs1: str(e.WECHAT_HUB_EXT_SEND_PS1).trim() || (here ? path.join(here, 'wechat-send.ps1') : ''),
+    sendPs1: sendPs1Raw || (here ? path.join(here, 'wechat-send.ps1') : ''),
     // 暂停文件：存在即整条 continue（不关 chat 也能一步停用）。
-    pauseFile: str(e.WECHAT_HUB_EXT_PAUSE_FILE).trim() || (here ? path.join(here, 'wechat-commands.pause') : ''),
+    pauseFile: pauseFileRaw || (here ? path.join(here, 'wechat-commands.pause') : ''),
     // 解释器覆盖（自测桩用；生产默认 powershell.exe / pwsh）。
-    sendCmd: str(e.WECHAT_HUB_EXT_SEND_CMD).trim(),
-    maxText: boundedInt(e.WECHAT_HUB_EXT_MAX_TEXT, DEFAULTS.maxText, 1, MAX_TEXT_CAP),
-    timeoutMs: boundedInt(e.WECHAT_HUB_EXT_TIMEOUT_MS, DEFAULTS.timeoutMs, TIMEOUT_MIN, TIMEOUT_MAX),
+    sendCmd: str(pick('sendCmd')).trim(),
+    maxText: boundedInt(pick('maxText'), DEFAULTS.maxText, 1, MAX_TEXT_CAP),
+    timeoutMs: boundedInt(pick('timeoutMs'), DEFAULTS.timeoutMs, TIMEOUT_MIN, TIMEOUT_MAX),
+    // 元信息：本次实际用到的配置文件（调试/灰度排查用，不含任何敏感内容）
+    configFile: cfgFile,
+    configFileExists: !!fromFile.existed,
+    configExplicit: explicit,
     paused: false, // 由调用方用 isPaused() 填；classify 本身是纯的
     platform,
   }

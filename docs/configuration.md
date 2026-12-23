@@ -317,10 +317,19 @@ powershell -ExecutionPolicy Bypass -File hub-supervisor.ps1 [-DryRun]
 安装/灰度/回滚见 [examples/pi-extension/README.md](../examples/pi-extension/README.md)，
 链路与风险见 [docs/architecture.md](architecture.md) §7 与 [docs/security.md](security.md) §5.1。
 
-全部配置都是环境变量（都有安全默认值；**不给就基本不生效**，fail-open）：
+全部配置都有安全默认值（**不给就基本不生效**，fail-open），两个来源、**同一套键**：
+
+```
+进程环境变量（非空）  >  配置文件同名键  >  内置默认值
+```
+
+- **环境变量**（`WECHAT_HUB_EXT_*`，见下表）优先级最高；
+- **配置文件** `wechat-commands.json`（见 §7.1）只补「环境变量没给」的键。它的用途是**不能重启 Orca 时也能灰度**：
+  Orca 在跑时新设的 User 级 env 进不了已在运行的 pi 子进程，而配置文件是每次 `input` 现读的（改即生效、删即停用）。
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
+| `WECHAT_HUB_EXT_CONFIG` | 空 | **配置文件路径（仅 env 支持，配置文件里不认这个键）**。设了就以它为准且**不再回退**；设了但文件不存在 → 空配置 + 一条告警。不设则按 §7.1 的顺序找 `wechat-commands.json` |
 | `WECHAT_HUB_EXT_BOT_DIRS` | 空 | **必填**。允许生效的 bot 主目录白名单（`;` 分隔；Windows 建议只用 `;`，posix 也可用 `:`）。**为空 = 扩展整体不生效**；目录可以是 bot 主目录或其子目录（如 `<bot-cwd>/.pi`）。灰度先只给一个目录 |
 | `WECHAT_HUB_EXT_SEND_PS1` | 扩展同目录的 `wechat-send.ps1` | 入队脚本绝对路径（部署时按实际填，如 `<repo>/wechat-send.ps1`）；不存在 → 一律 `continue` |
 | `WECHAT_HUB_EXT_PAUSE_FILE` | 扩展同目录的 `wechat-commands.pause` | 暂停文件：文件存在 → 所有指令直接 `continue`（不卸载扩展也能一步停用） |
@@ -330,3 +339,50 @@ powershell -ExecutionPolicy Bypass -File hub-supervisor.ps1 [-DryRun]
 | `WECHAT_HUB_EXT_SEND_CMD` | 空 | **仅自测/特殊部署**：覆盖解释器（默认 Windows `powershell.exe`、其它平台 `pwsh`）。设置后 argv 变成 `<SEND_CMD> <SEND_PS1> -Origin gateway …`（不带 `-NoProfile -File`） |
 
 扩展只支持 `/发 <文字>`（A2 MVP）：不做 `/发图`、`/提醒`、贴图（要读本机文件/定时器的能力只能在 A1 提供）。
+
+### 7.1 配置文件 `wechat-commands.json`（env 的替代/补充）
+
+**找哪个文件**（第一个「读到」的为准；**每个 `input` 事件都重新找、重新读**，无缓存）：
+
+| 顺序 | 路径 | 说明 |
+|---|---|---|
+| ① | `WECHAT_HUB_EXT_CONFIG` 指定的路径 | 设了就以它为准：存在则用；设了但不存在 → 空配置 + 一条 stderr 告警，**不再**往下找 |
+| ② | `<扩展文件所在目录>/wechat-commands.json` | 即装扩展时复制的目录（本机通常 `~/.pi/agent/extensions/`）。**灰度写这里** |
+| ③ | `<pi agent dir>/wechat-commands.json` | `<pi agent dir>` = `PI_CODING_AGENT_DIR`，未设则 `<home>/.pi/agent` |
+
+②③ 都不存在 → 空配置（扩展不生效，不告警）。文件在部署侧生成，**不进仓库**（示例一律用 `<...>` 占位）。
+
+**格式**：JSON 对象。键可写**短 camelCase** 或**环境变量名**，同一键两种都写了 → **camelCase 优先**。
+
+| camelCase | 等价环境变量 | 类型 | 说明 |
+|---|---|---|---|
+| `trigger` | `WECHAT_HUB_EXT_TRIGGER` | string | 可选触发词（`@x`），默认空 = 只认 `/`；整词 + 空白，大小写不敏感 |
+| `botDirs` | `WECHAT_HUB_EXT_BOT_DIRS` | string | **必填**。bot 主目录白名单，**多个目录用 `;` 分隔的单个字符串**（不是 JSON 数组）；为空 = 扩展不生效 |
+| `sendPs1` | `WECHAT_HUB_EXT_SEND_PS1` | string | `wechat-send.ps1` 绝对路径；默认扩展同目录的 `wechat-send.ps1` |
+| `pauseFile` | `WECHAT_HUB_EXT_PAUSE_FILE` | string | 暂停文件路径（存在即全部 `continue`）；也可来自配置文件，用于秒级停用 |
+| `sendCmd` | `WECHAT_HUB_EXT_SEND_CMD` | string | 仅自测/特殊部署：覆盖解释器 |
+| `maxText` | `WECHAT_HUB_EXT_MAX_TEXT` | number 或数字字符串 | 正文最大字符数，默认 `4000`，夹到 `20000` |
+| `timeoutMs` | `WECHAT_HUB_EXT_TIMEOUT_MS` | number 或数字字符串 | 发送脚本超时（毫秒），默认 `15000`，范围 `1000`–`120000` |
+
+```json
+{
+  "botDirs": "<bot-cwd>;<bot-cwd2>",
+  "sendPs1": "<repo>/wechat-send.ps1",
+  "pauseFile": "~/.pi/agent/extensions/wechat-commands.pause",
+  "trigger": "@<trigger>",
+  "maxText": 4000,
+  "timeoutMs": 15000
+}
+```
+
+**读取规则（全部 fail-open，绝不抛、绝不吞消息）**：
+
+- 文件不存在 = 空配置（正常状态，不告警）；
+- JSON 语法错 / 根不是对象 = 一行告警 + 按空配置处理；
+- 未知键、类型不对、数字键给了非数字 = **每个只写一行 stderr 告警并忽略该键**，不影响其它键；
+- 环境变量非空时，文件里的同名键被忽略（优先级见 §7 开头）；
+- 扩展日志多一个 `cfgSrc: "file" | "env"` 字段（只表示这次配置是否由配置文件补的，不含任何路径或正文）。
+
+**灰度/回滚**（配合 §7 的 env 表使用，详见 `examples/pi-extension/README.md`）：扩展文件本身换新版仍需重启对应 bot chat；
+**配置**不需要——写入/修改 `wechat-commands.json` 下一条消息就生效，删掉它立即停用（回到「未配置」），
+要秒级开关用 `pauseFile`。彻底回滚 = 删扩展文件 + 删配置文件 + 清 `WECHAT_HUB_EXT_BOT_DIRS`。

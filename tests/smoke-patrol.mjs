@@ -24,7 +24,7 @@ import {
   itemsBusy, agentsBusy, workersBusy, hubPending, hubJustRestarted, evalGlobalSkips,
   buildSuccessText, buildFailureText,
   shouldRotate, fillTitle, hubKeysForChat, applyHubKeys, diffNewChatId, diffNewHomeId,
-  buildRotateIntro, buildRotateSuccessText, buildRotateFailureText,
+  buildRotateIntro, buildRotateSuccessText, buildRotateFailureText, NOTIFY_WHY,
   normalizeState, serializeState, lockIsBusy, rotateLogIfNeeded, sanitizeFields,
   createSystemIo, normalizeConfig as _nc, runRound, acquireLock, releaseLock,
   parseJsonOutput, unwrap, resolveChats, exitCodeFor, parseArgs,
@@ -274,6 +274,32 @@ test('parseSessionJsonl: 最后一条 assistant usage 胜出（不累加）', ()
   const none = parseSessionJsonl(JSON.stringify({ type: 'message', message: { role: 'user', content: 'x' } }))
   check('parse.no usage', none.hasUsage === false && none.tokens === null)
   check('parse.empty', parseSessionJsonl('').hasUsage === false)
+})
+
+// Issue #4（2026-12-24 生产真实形态）：压缩之后还没有新的 assistant usage 时，最后一条 usage 是
+// 压缩前的旧上下文（526314）→ 必须判 stale、不拿它当用量；压缩条目自带的 usage 是摘要调用用量。
+test('parseSessionJsonl: compaction 之后无新 assistant usage → stale（不吃 526314）', () => {
+  const pre = [
+    JSON.stringify({ type: 'message', message: { role: 'user', content: 'hi' } }),
+    JSON.stringify({ type: 'message', message: { role: 'assistant', usage: { totalTokens: 526314 } } }),
+    JSON.stringify({ type: 'compaction', timestamp: '2026-12-23T12:38:35.000Z', usage: { totalTokens: 239782 } }),
+    JSON.stringify({ type: 'message', message: { role: 'user', content: 'next' } }),
+  ].join('\n')
+  const p = parseSessionJsonl(pre)
+  check('stale.hasUsage false', p.hasUsage === false)
+  check('stale.tokens null', p.tokens === null, p.tokens)
+  check('stale.flag true', p.usageStaleAfterCompaction === true)
+  check('stale.rawTokens kept', p.rawTokens === 526314, p.rawTokens)
+  check('stale.line numbers', p.lastAssistantUsageLine === 2 && p.lastCompactionLine === 3, [p.lastAssistantUsageLine, p.lastCompactionLine])
+  check('stale.compaction usage ignored', p.tokens !== 239782 && p.rawTokens !== 239782)
+  // 压缩之后出现新的 assistant usage（行号更大）→ 恢复为该条 totalTokens
+  const after = `${pre}\n${JSON.stringify({ type: 'message', message: { role: 'assistant', usage: { totalTokens: 35995 } } })}`
+  const q = parseSessionJsonl(after)
+  check('stale.recovered tokens', q.tokens === 35995, q.tokens)
+  check('stale.recovered flags', q.hasUsage === true && q.usageStaleAfterCompaction === false && q.lastAssistantUsageLine === 5)
+  // 回归：普通无 compaction 会话的测量不变
+  const plain = parseSessionJsonl(JSON.stringify({ type: 'message', message: { role: 'assistant', usage: { totalTokens: 1234 } } }))
+  check('stale.plain unchanged', plain.tokens === 1234 && plain.hasUsage === true && plain.usageStaleAfterCompaction === false)
 })
 
 // ================================================================ 阈值边界
@@ -710,6 +736,74 @@ test('runRound: 当天已处理过 → noop（S6 每会话同日一次）', asyn
   check('sameday.no send', h.calls.every((a) => !(a[1] === 'agent' && a[2] === 'send')))
 })
 
+// Issue #4 回归：stale 且「上一轮 success 待复核」时不清 pendingVerify（tokens=null 不得当已回落）
+test('runRound: pendingVerify + 用量 stale → 不误判回升、不清 pendingVerify', async () => {
+  const h = makeHarness({
+    usage: (id) => (id === GUID_INBOX
+      ? { ok: false, reason: 'stale_after_compaction', stale: true, messages: 3, lines: 60, compactions: 1, lastCompaction: { line: 60, at: '' }, lastAssistantUsageLine: 58, lastCompactionLine: 60 }
+      : { ok: true, tokens: 1000, messages: 1, lines: 10, lastCompaction: null }),
+  })
+  h.seedState({
+    version: 1, lastCheckAt: '', consecutiveFails: 0,
+    chats: { inbox: { lastActionAt: LONG_AGO, lastMode: 'compact', lastOutcome: 'success', tokensBefore: 150000, tokensAfter: 0, usageVerified: false, pendingVerify: true } },
+  })
+  const res = await runRound({ cfg: h.cfg, io: h.io, mode: 'once' })
+  check('pvstale.decision skip', res.chats.find((c) => c.key === 'inbox').decision === 'skip')
+  const st = h.readState()
+  check('pvstale.pendingVerify kept', st.chats.inbox.pendingVerify === true)
+  check('pvstale.usageVerified kept false', st.chats.inbox.usageVerified === false)
+  check('pvstale.tokensAfter kept', st.chats.inbox.tokensAfter === 0, st.chats.inbox.tokensAfter)
+  check('pvstale.no backfill log', h.readLog().every((l) => l.event !== 'verify_backfilled'))
+  check('pvstale.not healed', h.readLog().every((l) => l.event !== 'chat_state_healed'))
+})
+
+// Issue #4-r2：本轮无失败动作 → consecutiveFails 归零；decision=ok 的 chat 清掉旧 failed:* 残留
+test('runRound: clean 轮 → consecutiveFails 归 0 + 旧 failed:* 残留归位（success/pendingVerify 不碰）', async () => {
+  const h = makeHarness({ tokens: { [GUID_INBOX]: 50000, [GUID_MAILBOX]: 1000, [GUID_HOME]: 35995 } })
+  h.seedState({
+    version: 1, lastCheckAt: '2026-12-24T04:47:32+08:00', consecutiveFails: 2,
+    chats: {
+      home: { lastActionAt: LONG_AGO, lastAttemptAt: '2026-12-24T04:44:11+08:00', lastMode: 'compact', lastOutcome: 'failed:compact', tokensBefore: 526314, tokensAfter: 22450, usageVerified: false, pendingVerify: true },
+      inbox: { lastActionAt: '2026-12-23T18:53:27+08:00', lastMode: 'compact', lastOutcome: 'success', tokensBefore: 595299, tokensAfter: 27685, usageVerified: false, pendingVerify: true },
+    },
+  })
+  const res = await runRound({ cfg: h.cfg, io: h.io, mode: 'once' })
+  check('heal.outcome noop', res.outcome === 'noop', res.outcome)
+  const st = h.readState()
+  check('heal.fails zero', st.consecutiveFails === 0, st.consecutiveFails)
+  check('heal.home outcome ok', st.chats.home.lastOutcome === 'ok', st.chats.home.lastOutcome)
+  check('heal.home pendingVerify false', st.chats.home.pendingVerify === false)
+  check('heal.home tokensBefore current', st.chats.home.tokensBefore === 35995, st.chats.home.tokensBefore)
+  check('heal.home tokensAfter zero', st.chats.home.tokensAfter === 0)
+  check('heal.home lastActionAt untouched', st.chats.home.lastActionAt === LONG_AGO, st.chats.home.lastActionAt)
+  // 真正的 success + pendingVerify 一律不碰（留给 verifyUsageDrop 回填；这里 50000 ≪ 595299 已回落 → 回填）
+  check('heal.inbox success kept', st.chats.inbox.lastOutcome === 'success')
+  check('heal.inbox pendingVerify via verify path', st.chats.inbox.usageVerified === true
+    && h.readLog().some((l) => l.event === 'verify_backfilled' && l.chat === 'inbox'))
+  check('heal.inbox tokensBefore kept', st.chats.inbox.tokensBefore === 595299)
+  const healed = h.readLog().filter((l) => l.event === 'chat_state_healed')
+  check('heal.log once', healed.length === 1 && healed[0].chat === 'home' && healed[0].tokens === 35995, healed)
+  check('heal.no notify', h.notifies.length === 0)
+})
+
+// Issue #4-r2 回归：真失败轮不清 streak（1 → 2）
+test('runRound: 真失败轮不清连续失败计数', async () => {
+  const h = makeHarness({
+    tokens: { [GUID_INBOX]: 150000, [GUID_MAILBOX]: 1000, [GUID_HOME]: 1000 },
+    run: ({ argv, harness }) => {
+      if (argv[1] === 'agent' && argv[2] === 'send' && String(argv[4] || '').startsWith('PATROL_COMPACT')) {
+        harness.writeCompactState({ lastRequest: { runId: parseMarker(argv[4]).payload.runId, requestedAt: parseMarker(argv[4]).payload.requestedAt, outcome: 'failed', tokensBefore: 150000, tokensAfter: 0, usageVerified: false, error: 'session_busy' } })
+        return { ok: true, code: 0, stdout: envelope({}), stderr: '' }
+      }
+      return undefined
+    },
+  })
+  h.seedState({ version: 1, lastCheckAt: '', consecutiveFails: 1, chats: {} })
+  const res = await runRound({ cfg: h.cfg, io: h.io, mode: 'once' })
+  check('failround.outcome', res.outcome === 'compact_failed', res.outcome)
+  check('failround.fails incremented', h.readState().consecutiveFails === 2, h.readState().consecutiveFails)
+})
+
 test('runRound: 昨天处理过 → 今天仍可动', async () => {
   const box = {}
   const h = makeHarness({
@@ -944,6 +1038,67 @@ test('runRound: 下一轮回填 usageVerified（jsonl 已回落）', async () =>
   check('backfill.log', h.readLog().some((l) => l.event === 'verify_backfilled'))
 })
 
+// Issue #4：tokensAfter 为 null / undefined 时 verifyUsageDrop 不能因 Number(null)===0 误判「已回落」
+test('verifyUsageDrop: null/undefined tokensAfter 一律不判回落', () => {
+  check('verify.null after', verifyUsageDrop({ tokensBefore: 526314, tokensAfter: null, thresholdTokens: 500000 }) === false)
+  check('verify.undefined after', verifyUsageDrop({ tokensBefore: 526314, tokensAfter: undefined, thresholdTokens: 500000 }) === false)
+  check('verify.null before', verifyUsageDrop({ tokensBefore: null, tokensAfter: 1000, thresholdTokens: 500000 }) === false)
+})
+
+// Issue #4：压缩后用量 stale 的会话 → 本轮 skip，不压、不 failThen、不计失败、不告警、不动 pendingVerify
+test('runRound: 压缩后用量 stale → 该会 skip（不压/不计失败/不告警/pendingVerify 不动）', async () => {
+  const h = makeHarness({
+    usage: (id) => {
+      if (id === GUID_HOME) {
+        return {
+          ok: false, reason: 'stale_after_compaction', stale: true,
+          messages: 20, lines: 1018, compactions: 1,
+          lastCompaction: { line: 1018, at: '2026-12-23T12:38:35.000Z' },
+          lastAssistantUsageLine: 1017, lastCompactionLine: 1018,
+        }
+      }
+      return { ok: true, tokens: 1000, messages: 1, lines: 10, lastCompaction: null }
+    },
+  })
+  // 生产 state 形态：failed:compact + pendingVerify + consecutiveFails 2
+  h.seedState({
+    version: 1, lastCheckAt: '', consecutiveFails: 2,
+    chats: { home: { lastActionAt: LONG_AGO, lastMode: 'compact', lastOutcome: 'failed:compact', tokensBefore: 526314, tokensAfter: 0, usageVerified: false, pendingVerify: true } },
+  })
+  const res = await runRound({ cfg: h.cfg, io: h.io, mode: 'once' })
+  const home = res.chats.find((c) => c.key === 'home')
+  check('stale.decision skip', home.decision === 'skip', home.decision)
+  check('stale.reason', home.reason === 'usage_stale_after_compaction', home.reason)
+  check('stale.tokens null', home.tokens === null, home.tokens)
+  check('stale.outcome noop/skipped', res.outcome === 'noop' || res.outcome === 'skipped', res.outcome)
+  check('stale.no send', h.calls.every((a) => !(a[1] === 'agent' && a[2] === 'send')))
+  check('stale.no notify', h.notifies.length === 0, h.notifies)
+  const st = h.readState()
+  check('stale.fails reset', st.consecutiveFails === 0, st.consecutiveFails) // Issue #4-r2：本轮无失败动作 → 旧 streak 清零
+  check('stale.pendingVerify kept', st.chats.home.pendingVerify === true)
+  check('stale.lastOutcome kept', st.chats.home.lastOutcome === 'failed:compact')
+  check('stale.tokensAfter kept', st.chats.home.tokensAfter === 0)
+  check('stale.no verify_backfilled', h.readLog().every((l) => l.event !== 'verify_backfilled'))
+  check('stale.stale log', h.readLog().some((l) => l.event === 'usage_stale_after_compaction'
+    && l.chat === 'home' && l.chatHash && l.lastCompactionLine === 1018 && l.lastAssistantUsageLine === 1017))
+  check('stale.log no body', h.readLog().filter((l) => l.event === 'usage_stale_after_compaction').every((l) => !('text' in l) && !('content' in l)))
+  check('stale.no failure log', h.readLog().every((l) => l.event !== 'compact_failed' && l.event !== 'compact_failed_ext'))
+  check('stale.no failure notify log', h.readLog().every((l) => !(l.event === 'notify_sent' && l.kind === 'failure')))
+  check('stale.no circuit', h.readLog().every((l) => l.event !== 'circuit_opened') && fs.existsSync(h.cfg.circuitPath) === false)
+  // 再补一条新的 assistant usage 后，tokens 恢复 → 正常阈值判定（35995 < 500000 → ok 不压）
+  const h2 = makeHarness({ tokens: { [GUID_INBOX]: 1000, [GUID_MAILBOX]: 1000, [GUID_HOME]: 35995 } })
+  h2.seedState({
+    version: 1, lastCheckAt: '', consecutiveFails: 2,
+    chats: { home: { lastActionAt: LONG_AGO, lastMode: 'compact', lastOutcome: 'failed:compact', tokensBefore: 526314, tokensAfter: 0, usageVerified: false, pendingVerify: true } },
+  })
+  const res2 = await runRound({ cfg: h2.cfg, io: h2.io, mode: 'once' })
+  const home2 = res2.chats.find((c) => c.key === 'home')
+  check('recovered.tokens', home2.tokens === 35995, home2.tokens)
+  check('recovered.decision ok', home2.decision === 'ok', home2.decision)
+  check('recovered.no send', h2.calls.every((a) => !(a[1] === 'agent' && a[2] === 'send')))
+  check('recovered.no notify', h2.notifies.length === 0)
+})
+
 test('runRound: success 但看不到 compaction 条目 → 告警 + 停手，且不进分支②', async () => {
   const box = {}
   const h = makeHarness({
@@ -1100,15 +1255,16 @@ test('分支② 关闭（默认）：压缩失败只告警停手', async () => {
 const OVER = { [GUID_INBOX]: 150000, [GUID_MAILBOX]: 1000, [GUID_HOME]: 1000 }
 const MEM_PREFIX = MEMORY_PROMPT.slice(0, 6)
 
-test('F2: memory 失败只记 lastAttemptAt，不写 lastActionAt（同日仍可重试）', async () => {
-  const box = { change: false }
+test('F2: memory 失败（send_failed）只记 lastAttemptAt，不写 lastActionAt（同日仍可重试）', async () => {
+  const box = { fail: true }
   const h = makeHarness({
     tokens: { ...OVER },
     config: { memory: { enabled: true, timeoutSec: 1 } },
     run: ({ argv, harness }) => {
       const text = String(argv[4] || '')
       if (argv[1] === 'agent' && argv[2] === 'send' && text.startsWith(MEM_PREFIX)) {
-        if (box.change) fs.appendFileSync(harness.memoryFile, '- 新要点\n', 'utf8')
+        if (box.fail) return { ok: false, code: 1, stdout: '', stderr: 'boom', error: 'memory_send_failed' }
+        fs.appendFileSync(harness.memoryFile, '- 新要点\n', 'utf8')
         return { ok: true, code: 0, stdout: envelope({ requestId: 'r-mem' }), stderr: '' }
       }
       if (argv[1] === 'agent' && argv[2] === 'send' && text.startsWith('PATROL_COMPACT')) {
@@ -1127,13 +1283,54 @@ test('F2: memory 失败只记 lastAttemptAt，不写 lastActionAt（同日仍可
   check('f2.no lastActionAt on failure', !st1.chats.inbox.lastActionAt, st1.chats.inbox.lastActionAt)
   check('f2.lastAttemptAt set', typeof st1.chats.inbox.lastAttemptAt === 'string' && st1.chats.inbox.lastAttemptAt.length > 0)
   check('f2.outcome memory', st1.chats.inbox.lastOutcome === 'failed:memory', st1.chats.inbox.lastOutcome)
-  check('f2.log memory_unchanged', h.readLog().some((l) => l.event === 'memory_unchanged'))
+  check('f2.consecutiveFails 1', st1.consecutiveFails === 1, st1.consecutiveFails)
+  check('f2.log no memory_unchanged', !h.readLog().some((l) => l.event === 'memory_unchanged'))
 
-  // 同日第二次：S6 不能挡住（lastActionAt 为空），memory 这次有变化 → 压缩成功
-  box.change = true
+  // 同日第二次：S6 不能挡住（lastActionAt 为空），memory 这次正常 → 压缩成功
+  box.fail = false
   const second = await runRound({ cfg: h.cfg, io: h.io, mode: 'once' })
   check('f2.retry same day works', second.outcome === 'compact_ok', second.outcome)
   check('f2.lastActionAt set on success', !!h.readState().chats.inbox.lastActionAt)
+})
+
+// 回归（2026-12-23 线上事故）：模型判定「无新要点」→ MEMORY.md 不变 → memory_unchanged
+// 被当成硬失败（failed:memory / consecutiveFails++ / 熔断 / failure 通知）。无变化必须算正常。
+test('memory_unchanged（无新要点）不算失败：继续压缩、不熔断、不发失败通知', async () => {
+  const h = makeHarness({
+    tokens: { ...OVER },
+    config: { memory: { enabled: true, timeoutSec: 1 }, limits: { maxConsecutiveFails: 1 } },
+    run: ({ argv, harness }) => {
+      const text = String(argv[4] || '')
+      if (argv[1] === 'agent' && argv[2] === 'send' && text.startsWith(MEM_PREFIX)) {
+        // 模型按 prompt 只回 DONE：MEMORY.md 保持不变
+        return { ok: true, code: 0, stdout: envelope({ requestId: 'r-mem' }), stderr: '' }
+      }
+      if (argv[1] === 'agent' && argv[2] === 'send' && text.startsWith('PATROL_COMPACT')) {
+        const m = parseMarker(text)
+        harness.afterMarker = true
+        harness.writeCompactState({ lastRequest: { runId: m.payload.runId, requestedAt: m.payload.requestedAt, outcome: 'success', tokensBefore: 150000, tokensAfter: 30000, usageVerified: false, error: '' } })
+        harness.tokensFor({ [GUID_INBOX]: 30000, [GUID_MAILBOX]: 1000, [GUID_HOME]: 1000 })
+        return { ok: true, code: 0, stdout: envelope({}), stderr: '' }
+      }
+      return undefined
+    },
+  })
+  h.seedState({ version: 1, lastCheckAt: '', consecutiveFails: 0, circuitOpen: false, chats: {} })
+  const res = await runRound({ cfg: h.cfg, io: h.io, mode: 'once' })
+  const logs = h.readLog()
+  check('mu.outcome compact_ok', res.outcome === 'compact_ok', res.outcome)
+  check('mu.log memory_unchanged', logs.some((l) => l.event === 'memory_unchanged'))
+  check('mu.log memory_unchanged_continue', logs.some((l) => l.event === 'memory_unchanged_continue'))
+  check('mu.no compact_failed', !logs.some((l) => l.event === 'compact_failed'))
+  check('mu.no circuit_opened', !logs.some((l) => l.event === 'circuit_opened'))
+  check('mu.no circuit file', !fs.existsSync(h.cfg.circuitPath))
+  check('mu.no failure notify', !h.notifies.some((n) => n.why === NOTIFY_WHY.failure), h.notifies.map((n) => n.why))
+  const st = h.readState()
+  check('mu.consecutiveFails 0', st.consecutiveFails === 0, st.consecutiveFails)
+  check('mu.lastOutcome success', st.chats.inbox.lastOutcome === 'success', st.chats.inbox.lastOutcome)
+  check('mu.memory untouched', fs.readFileSync(h.memoryFile, 'utf8') === '- 旧要点一条\n')
+  check('mu.backup written', fs.readdirSync(h.hubDir).some((f) => f.startsWith('MEMORY.md.bak-')))
+  check('mu.success notify', h.notifies.some((n) => n.why === NOTIFY_WHY.success))
 })
 
 test('F9: extension_missing → 不发标记、不写记忆、high 告警；日志不含绝对路径', async () => {
@@ -1257,8 +1454,8 @@ test('F7: 通知 -Why 按场景区分', async () => {
   check('why.success no rotate wording', !ok.notifies[0].why.includes('换新会话'))
 
   const bad = makeHarness({ tokens: { ...OVER }, config: { memory: { enabled: true, timeoutSec: 1 } }, run: ({ argv }) => {
-    if (argv[1] === 'agent' && argv[2] === 'send' && String(argv[4] || '').startsWith('MEMORY_PROMPT'.slice(0, 0) + '【系统维护')) {
-      return { ok: true, code: 0, stdout: envelope({ requestId: 'r' }), stderr: '' }
+    if (argv[1] === 'agent' && argv[2] === 'send' && String(argv[4] || '').startsWith(MEM_PREFIX)) {
+      return { ok: false, code: 1, stdout: '', stderr: 'boom', error: 'memory_send_failed' }
     }
     return undefined
   } })

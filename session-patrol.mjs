@@ -358,13 +358,20 @@ export function usageTotal(usage) {
 }
 
 // 解析 pi session jsonl：只认最后一条带 usage 的 assistant message（压缩后上下文被重置，绝不累加）。
+// Issue #4（2026-12-24）：压缩之后若还没有新的 assistant usage，最后一条 usage 属于**压缩前**的
+// 旧上下文（例如 526314），绝不能当作当前用量 —— 否则会拿它超阈值去压一个已经压过的会话，
+// pi 回 "Nothing to compact (session too small)"。此处按行号判 stale：
+//   lastCompactionLine > lastAssistantUsageLine → hasUsage=false / tokens=null / usageStaleAfterCompaction=true
+// 等压缩后出现新的 assistant usage（行号更大）再恢复为该条 usage 的 totalTokens。
 export function parseSessionJsonl(text) {
   let lastUsage = null
+  let lastUsageLine = 0
   let messages = 0
   let compactions = 0
   let badLines = 0
   let lineNo = 0
   let lastCompaction = null
+  let lastCompactionLine = 0
   for (const line of String(text || '').split('\n')) {
     if (!line) continue
     lineNo++
@@ -374,15 +381,28 @@ export function parseSessionJsonl(text) {
     if (entry.type === 'message') {
       messages++
       const msg = entry.message
-      if (msg && msg.role === 'assistant' && msg.usage) lastUsage = msg.usage
+      if (msg && msg.role === 'assistant' && msg.usage) { lastUsage = msg.usage; lastUsageLine = lineNo }
     } else if (entry.type === 'compaction') {
+      // compaction 条目自带的 usage 是摘要调用的用量，不是压缩后的上下文大小 → 不当作 tokens。
       compactions++
+      lastCompactionLine = lineNo
       const at = entry.timestamp || entry.ts || entry.createdAt || entry.at || entry.time || ''
       lastCompaction = { line: lineNo, at: typeof at === 'string' ? at : '' }
     }
   }
-  const tokens = usageTotal(lastUsage)
-  return { hasUsage: tokens !== null, tokens, usage: lastUsage, messages, compactions, badLines, lines: lineNo, lastCompaction }
+  const rawTokens = usageTotal(lastUsage)
+  const usageStaleAfterCompaction = rawTokens !== null && lastCompactionLine > lastUsageLine
+  const tokens = usageStaleAfterCompaction ? null : rawTokens
+  return {
+    hasUsage: tokens !== null,
+    tokens,
+    usage: lastUsage,
+    rawTokens,
+    usageStaleAfterCompaction,
+    lastAssistantUsageLine: lastUsageLine,
+    lastCompactionLine,
+    messages, compactions, badLines, lines: lineNo, lastCompaction,
+  }
 }
 
 // 契约修订（WP-B 实测）：压缩刚结束时 pi 的 getContextUsage() 返回 null，扩展先写
@@ -446,7 +466,10 @@ export function stateMatchesRequest(lastRequest, wanted) {
 }
 
 // usageVerified 算式（与扩展侧冻结为同一条）：tokensAfter < tokensBefore*ratio 或 < 阈值。
+// Issue #4：tokensAfter 为 null（用量未知 / 压缩后 stale）时绝不能当成 0 判「已回落」
+// （Number(null) === 0 会让 `after < before*ratio` 恒真）→ 直接返回 false，调用方保持 pendingVerify。
 export function verifyUsageDrop({ tokensBefore, tokensAfter, thresholdTokens, verifyRatio = 0.6 }) {
+  if (tokensBefore === null || tokensBefore === undefined || tokensAfter === null || tokensAfter === undefined) return false
   const before = Number(tokensBefore)
   const after = Number(tokensAfter)
   if (!Number.isFinite(before) || !Number.isFinite(after) || before <= 0) return false
@@ -719,6 +742,44 @@ export function serializeState(state) {
   return out
 }
 
+// Issue #4-r2：旧误报残留归位（只针对 "failed:*"，绝不碰真正的 success / pendingVerify）。
+// 口径（自洽、可审计）：本轮实测 tokens 已低于阈值（chat.decision='ok'，没发起任何动作）的会话，
+// 若 state 里还挂着 failed:* 的旧结论，就按「当前量已正常」归位：
+//   lastOutcome='ok'、pendingVerify=false、usageVerified=false、
+//   tokensBefore=当前实测 tokens、tokensAfter=0（= 未压缩；0 与既有 state 的「无值」语义一致）；
+//   lastActionAt / lastAttemptAt 一律不动（S6「同日一次」与时间线保持原样）。
+// 只写 chat key / chatHash / tokens，不写正文。
+export function healStaleOutcomes({ state, chats, log }) {
+  let healed = 0
+  const entries = state && state.chats && typeof state.chats === 'object' ? state.chats : null
+  if (!entries || !Array.isArray(chats)) return 0
+  for (const chat of chats) {
+    if (!chat || chat.decision !== 'ok') continue
+    const tokens = Number(chat.tokens)
+    if (!Number.isFinite(tokens) || tokens <= 0) continue
+    const entry = entries[chat.key]
+    if (!entry || typeof entry !== 'object') continue
+    const prevOutcome = String(entry.lastOutcome || '')
+    if (!prevOutcome.startsWith('failed:')) continue
+    entry.lastOutcome = 'ok'
+    entry.pendingVerify = false
+    entry.usageVerified = false
+    entry.tokensBefore = Math.trunc(tokens)
+    entry.tokensAfter = 0
+    healed++
+    if (typeof log === 'function') {
+      log('chat_state_healed', {
+        chat: chat.key, chatHash: chat.chatHash || '',
+        prevOutcome: safeStr(prevOutcome, 40), tokens: Math.trunc(tokens),
+      })
+    }
+  }
+  return healed
+}
+
+// 「本轮无任何失败动作」的结局：连续失败计数可以归零（不要被 busy/pause/not_due 之类无辜清零）。
+const CLEAN_ROUND_OUTCOMES = new Set(['noop', 'compact_ok', 'rotate_ok'])
+
 export function lockIsBusy(existing, pidAlive) {
   if (!existing || typeof existing !== 'object') return false
   const pid = Number(existing.pid)
@@ -864,7 +925,12 @@ export function createSystemIo(env = process.env) {
         let text
         try { text = fs.readFileSync(nativeId, 'utf8') } catch { return { ok: false, reason: 'session_unreadable' } }
         const parsed = parseSessionJsonl(text)
-        const meta = { messages: parsed.messages, lines: parsed.lines, compactions: parsed.compactions, lastCompaction: parsed.lastCompaction }
+        const meta = {
+          messages: parsed.messages, lines: parsed.lines, compactions: parsed.compactions, lastCompaction: parsed.lastCompaction,
+          lastAssistantUsageLine: parsed.lastAssistantUsageLine, lastCompactionLine: parsed.lastCompactionLine,
+        }
+        // 压缩后还没有新的 assistant usage：当前用量未知（旧 usage 已不代表当前上下文）→ 不测、不压。
+        if (parsed.usageStaleAfterCompaction) return { ok: false, reason: 'stale_after_compaction', stale: true, ...meta }
         if (!parsed.hasUsage) return { ok: false, reason: 'usage_unknown', ...meta }
         return { ok: true, tokens: parsed.tokens, fileHash: hash8(nativeId), ...meta }
       } catch (e) {
@@ -1011,6 +1077,12 @@ export async function runRound(ctx) {
   const finishRound = async (outcome) => {
     result.outcome = outcome
     if (!readOnly) {
+      // Issue #4-r2：① 本轮没有任何失败动作（noop / 全部 ok / 动作全成功）→ 连续失败计数归零，
+      // 免得陈旧的 streak 让下一次真失败直接凑到熔断阈值；busy/pause/not_due 这类「没测」的轮次不清零。
+      if (CLEAN_ROUND_OUTCOMES.has(outcome)) state.consecutiveFails = 0
+      // ② 本轮 decision=ok（低于阈值、没动它）的会话：清掉上次误报留下的 failed:* 痕迹。
+      // 与是否 clean 无关：这里只是把「实测已正常」如实落盘；真正的 success/pendingVerify 不碰。
+      healStaleOutcomes({ state, chats: result.chats, log })
       state.lastCheckAt = iso(io.now())
       state.circuitOpen = cfg.limits.maxConsecutiveFails > 0 && io.exists(cfg.circuitPath)
       const written = io.writeFileAtomic(cfg.statePath, JSON.stringify(serializeState(state), null, 2) + '\n')
@@ -1106,6 +1178,16 @@ export async function runRound(ctx) {
     const usage = await Promise.resolve(io.resolveUsage(cfg, chat.realId))
     if (!usage || !usage.ok) {
       chat.reason = `usage_${(usage && usage.reason) || 'unknown'}`
+      // decision 保持 skip：不压、不 failThen、不动 consecutiveFails、不发 failure 通知。
+      if (usage && usage.stale === true) {
+        chat.usageStale = true
+        log('usage_stale_after_compaction', {
+          chat: key, chatHash: chat.chatHash, reason: chat.reason,
+          lastAssistantUsageLine: usage.lastAssistantUsageLine || 0,
+          lastCompactionLine: usage.lastCompactionLine || 0,
+          compactions: usage.compactions || 0, lines: usage.lines || 0,
+        })
+      }
       log('usage_unavailable', { chat: key, chatHash: chat.chatHash, reason: chat.reason })
       result.chats.push(chat)
       continue
@@ -1118,7 +1200,9 @@ export async function runRound(ctx) {
     // 契约修订（WP-B）：上一轮「compression 成功但当时拿不到 tokensAfter」的会话，
     // 本轮按 jsonl 最后一条 assistant usage 复量；已回落则回填 usageVerified=true 的审计日志。
     const prev = state.chats[key]
-    if (prev && prev.pendingVerify === true && prev.lastOutcome === 'success') {
+    // Issue #4：用量 stale / 为 null 时不做回落复核，也不动 pendingVerify。
+    if (prev && prev.pendingVerify === true && prev.lastOutcome === 'success'
+      && usage.tokens !== null && usage.tokens !== undefined && usage.stale !== true) {
       const before = Number(prev.tokensBefore) || 0
       if (verifyUsageDrop({ tokensBefore: before, tokensAfter: usage.tokens, thresholdTokens: chat.thresholdTokens, verifyRatio: cfg.compact.verifyRatio })) {
         prev.pendingVerify = false
@@ -1517,6 +1601,8 @@ async function compactOne({ cfg, io, chat, state, result, log, threshold, runId 
   const memory = await flushMemory({ cfg, io, chat, log, runId })
   if (!memory.ok) return failThen('memory', memory.reason)
   if (memory.skipped) log('memory_skipped', { chat: chat.key, reason: memory.reason })
+  // 「无新要点」是正常结果：只记一笔继续日志，继续走压缩（不算失败、不进 failThen）
+  else if (memory.changed === false) log('memory_unchanged_continue', { chat: chat.key, chatHash: chat.chatHash, runId, reason: memory.reason })
 
   // ---- ② 发标记（正文恰好一行）
   const markerText = buildMarkerText(cfg, { runId, requestedAt })
@@ -1693,8 +1779,11 @@ async function flushMemory({ cfg, io, chat, log, runId }) {
     await Promise.resolve(io.sleep(2000))
     waitedMs += 2000
   }
+  // 模型按 prompt「如无新要点就只回复 DONE」是允许的正常结果：原文存在且可读、备份已完成、
+  // 提示已送达，只是没有新要点。这种情况必须返回成功语义（changed:false），
+  // 否则一次正常的记忆整理会被当成硬失败 → consecutiveFails++ → 熔断 + 失败通知。
   log('memory_unchanged', { chat: chat.key, runId, waitedMs })
-  return { ok: false, reason: 'memory_unchanged' }
+  return { ok: true, changed: false, reason: 'memory_unchanged', backup }
 }
 
 // 通知主人：只走 wechat-ask.ps1（禁直调 wechat-send.ps1 / 禁写 outbox）。

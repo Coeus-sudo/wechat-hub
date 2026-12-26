@@ -380,18 +380,10 @@ async function tick() {
     for (const [id, row] of map) {
       if (row.state !== 'given_up') continue
       if (alertedGivenUp.has(id) || st.alertedGivenUp.includes(id)) continue
-      const body = [
-        '【P0 需决策】有一条微信消息放弃投递',
-        '项目：微信中台',
-        '事项：watchdog',
-        '类型：given_up',
-        '————————',
-        `消息 id：${id}`,
-        `原因：${row.reason || '未知'}`,
-        `尝试次数：${row.attempt ?? '未知'}`,
-        '————————',
-        '这条内容没有送达。看详情：node wechat-hub.mjs status --id ' + id,
-      ].join('\n')
+      const attempts = row.attempt === undefined || row.attempt === null ? 0 : Number(row.attempt)
+      const body = attempts > 0
+        ? `有一条发给你的消息试了 ${attempts} 次还是没发出去，已经放弃了；回头我再跟你说那条是什么。`
+        : '有一条发给你的消息没发出去，已经放弃了；回头我再跟你说那条是什么。'
       if (!DRY) {
         enqueue({ level: 'P0', project: '微信中台', title: '消息放弃投递', body, type: 'given_up', ref: id })
         st.alertedGivenUp.push(id)
@@ -464,24 +456,18 @@ async function tick() {
     st.lastAlertAt = isoLocal()
     saveWdState(st)
     const downSec = downSinceMs ? Math.max(1, Math.round((Date.now() - downSinceMs) / 1000)) : null
-    const downText = downSec === null ? null
-      : downSec < 120 ? `掉线约：${downSec} 秒`
-      : `掉线约：${Math.round(downSec / 60)} 分钟`
+    const downMin = downSec === null ? null : Math.round(downSec / 60)
+    const downText = downSec === null ? ''
+      : downSec < 120 ? `${downSec} 秒`
+      : downMin >= 60 ? `${Math.round(downMin / 6) / 10} 小时`
+      : `${downMin} 分钟`
+    const whyText = p.reason === 'graceful_stop' ? '被正常停掉'
+      : p.reason === 'heartbeat_stale' ? '卡住'
+      : p.reason === 'inbound_stale' ? '收消息卡住'
+      : '退出'
     const queued = outboxStates()
     const pending = [...queued.values()].filter((r) => r.state === 'queued').length
-    const body = [
-      '【P1 进展】微信中台掉线，已自动恢复',
-      '项目：微信中台',
-      '事项：watchdog',
-      '类型：alert',
-      '————————',
-      `原因：${p.reason === 'graceful_stop' ? '被正常停止' : p.reason === 'heartbeat_stale' ? '进程卡死（心跳停滞）' : p.reason === 'inbound_stale' ? '入站轮询僵死' : '进程消失（崩溃/被杀）'}`,
-      downText,
-      `处置：已自动拉起，pid ${restarted.pid}`,
-      `影响：期间排队 ${pending} 条，正在投递`,
-      '————————',
-      '本条由 watchdog 自动发出，无需回复。',
-    ].filter(Boolean).join('\n')
+    const body = `微信中台刚才${whyText}了${downText ? '约 ' + downText : ''}，已经自动恢复；期间 ${pending} 条没发出去的消息会接着补发，不用管。`
     enqueue({ level: 'P1', project: '微信中台', title: p.reason === 'inbound_stale' ? '入站轮询僵死已自动恢复' : '中台掉线已自动恢复', body, type: 'alert' })
     wlog({ event: 'restarted', pid: restarted.pid, handle: restarted.handle, reason: p.reason })
     say(`已拉起：pid ${restarted.pid}`)
@@ -498,16 +484,7 @@ async function tick() {
   // --- 3) 拉不起来 → 兜底直发 ---
   wlog({ event: 'restart_exhausted', reason: p.reason, lastErr })
   say('两次拉起都失败，走兜底直发')
-  const text = [
-    '【P0 需决策】微信中台已经连续两次拉起失败',
-    '项目：微信中台',
-    '————————',
-    `原因：${p.reason}`,
-    `最近错误：${String(lastErr).slice(0, 120) || '未知'}`,
-    '',
-    '这条消息由 watchdog 绕过中台直接发出，因为中台已经起不来。',
-    '请回到电脑前检查，或直接跟 agent 说话。',
-  ].join('\n')
+  const text = '微信中台启动不起来了，试了两次都不行，你回电脑前看一眼。'
   const e = NO_EMERGENCY ? { ok: false, reason: 'disabled' } : await emergencySend(text)
   wlog({ event: 'emergency_result', ...e })
   return { action: 'restart_failed', emergency: e }

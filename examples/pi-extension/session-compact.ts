@@ -12,6 +12,9 @@
 // 硬口径：
 //   * 只有「正文恰好一行、且首个空格前的 token 与标记完全相等」才动作；其余一律 `{action:'continue'}`（fail-open，
 //     绝不吞正常消息、绝不把普通聊天当命令）。
+//   * 解析前**先剥 Orca 注入前缀**（`[Orca: your other chats active …]` + `<<<`…`>>>` banner 块、单行 `[Orca: …]`）：
+//     Issue #4 就是 marker 被前缀顶成多行 → 拦不住 → 标记进模型（note_marker_leaked）。剥离严格 fail-closed：
+//     形态不完整/不合规则不剥、原样放行；前缀块内的 `PATROL_COMPACT` 字面行也绝不算命中。
 //   * 命中后**一律** `handled`（即使压缩失败也不把标记泄漏给模型白烧 token）。
 //   * 不新建会话、不切会话、不重启、不发任何外部消息、不调 orca CLI、不改任何其他文件、不读 token/凭据。
 //   * 日志/状态只写结构化短字段：不落正文、不落正文长度以外的隐私内容；错误串限长 + 去控制符。
@@ -26,9 +29,11 @@
 //   { "keepRecentTokens": 20000, "thresholdTokens": 100000, "stateFile": "<path>", "logPath": "<path>",
 //     "marker": "PATROL_COMPACT", "chatLabel": "<部署侧标签，如 收信箱>", "requestTimeoutMs": 150000 }
 //
-// chatId 取值：`ORCA_PANE_KEY`（Orca chat 的子进程环境变量，形如
-// `structured-agent-session-<chatId>:<nonce>`）中间的 chatId；取不到时退回 pi 的 sessionId，再取不到写空串。
-// 巡检按 runId + requestedAt 匹配（chatId 仅作审计字段）。
+// chatId 取值（**审计字段，但巡检会拿它做「这是不是我这条 chat 的结果」的比对**）：
+//   ① `ORCA_AGENT_SESSION_ID`（Orca 给 agent 子进程的实际环境变量，值就是 `orca agent list` 里的 orcaSessionId，
+//      即 `orca bot chats` 打印的 chat id；2026-12-23 实测本机 pi 子进程只有它，**没有** `ORCA_PANE_KEY`）；
+//   ② `ORCA_PANE_KEY`（形如 `structured-agent-session-<chatId>:<nonce>`）中间那段；
+//   ③ pi 的 sessionId（前两个都取不到时的兼容回落；巡检会因此记 `state_chat_mismatch` 并一直等到 timeout）。
 
 import fs from 'node:fs'
 import path from 'node:path'
@@ -213,6 +218,93 @@ function writeState(cfg: any, lastRequest: any, log: any): boolean {
 }
 
 // ---------------------------------------------------------------------------
+// Orca 注入前缀剥离
+// ---------------------------------------------------------------------------
+//
+// 现场（Issue #4）：Orca 会在 user 消息**前面**注入提示块，导致「正文恰好一行」的 marker 变成多行，
+// parseMarker 返回 null → fail-open continue → 标记进了模型（note_marker_leaked）+ 上下文不压缩。
+// 实测三种注入形态：
+//   ① banner 块：`[Orca: your other chats active in the last 48 h …]` + `<<<` 行 + 若干 `chat:` 行 + `>>>` 行；
+//   ② 单行提示：一整行 `[Orca: …]`（以 `]` 结尾）；
+//   ③ 二者可叠加，之后才是「真正文」（marker 或普通 prompt）。
+//
+// 规则严格 fail-closed：形态不完整/不符合预期 → **不剥**（原样返回），于是 parseMarker 不匹配 → continue。
+// 只剥「开头连续」的注入块；正文中间出现的 `[Orca:` 一律不动。返回的是**剩余正文**（已 trimStart）。
+
+const ORCA_BANNER_HEAD = '[Orca: your other chats active'
+const ORCA_BANNER_MAX_LINES = 16 // banner 块内非空行（每行 `chat:` 开头）上限
+
+// 返回 { text, strippedLines, strippedLen }：strippedLines=0 表示没剥（text 与入参**逐字符一致**）。
+function stripOrcaPrefix(text: any): any {
+  const raw = String(text === undefined || text === null ? '' : text)
+  // 保留行尾换行地切行：拼回去与原文一致（不把 CRLF 改成 LF）。
+  const lines: string[] = raw.match(/[^\n]*\n|[^\n]+$/g) || []
+  if (!lines.length) return { text: raw, strippedLines: 0, strippedLen: 0 }
+  const bodyOf = (i: number): string => lines[i].replace(/\r?\n$/, '')
+
+  let i = 0
+  // trimStart：跳过开头空行（只有真剥过才计入 stripped）
+  while (i < lines.length && bodyOf(i).trim() === '') i++
+
+  let stripped = false
+  while (i < lines.length) {
+    const line = bodyOf(i)
+    const bt = line.trimStart()
+
+    // ① banner 块：必须以 `[Orca: your other chats active` 开头，且结构完整合规
+    if (bt.startsWith(ORCA_BANNER_HEAD)) {
+      let lt = -1
+      for (let j = i + 1; j < lines.length; j++) {
+        if (bodyOf(j).trim() === '<<<') {
+          lt = j
+          break
+        }
+      }
+      if (lt < 0) break // 有头无 `<<<` → 不剥
+      let gt = -1
+      for (let j = lines.length - 1; j > lt; j--) {
+        if (bodyOf(j).trim() === '>>>') {
+          gt = j // 块尾取**最后**一个 `>>>`（同 mailbox-direct 的 CB-G1 教训）
+          break
+        }
+      }
+      if (gt < 0) break // 有 `<<<` 无 `>>>` → 不剥
+      let ok = true
+      let cnt = 0
+      for (let j = lt + 1; j < gt; j++) {
+        const inner = bodyOf(j)
+        if (inner.trim() === '') continue
+        cnt++
+        if (cnt > ORCA_BANNER_MAX_LINES || !/^chat:/.test(inner)) {
+          ok = false // 块内有非 `chat:` 行 / 行数超限 → 不剥
+          break
+        }
+      }
+      if (!ok) break
+      i = gt + 1
+      stripped = true
+      while (i < lines.length && bodyOf(i).trim() === '') i++ // 含其后空白
+      continue
+    }
+
+    // ② 单行提示：该行以 `[Orca: ` 开头并以 `]` 结尾
+    const oneLine = bt.trimEnd()
+    if (oneLine.startsWith('[Orca: ') && oneLine.endsWith(']')) {
+      i++
+      stripped = true
+      while (i < lines.length && bodyOf(i).trim() === '') i++
+      continue
+    }
+
+    break // ③ 其它内容 → 停止
+  }
+
+  if (!stripped) return { text: raw, strippedLines: 0, strippedLen: 0 }
+  const rest = lines.slice(i).join('').replace(/^\s+/, '')
+  return { text: rest, strippedLines: i, strippedLen: raw.length - rest.length }
+}
+
+// ---------------------------------------------------------------------------
 // 标记解析
 // ---------------------------------------------------------------------------
 
@@ -300,6 +392,14 @@ export default function (pi: any) {
   }
 
   function chatIdOf(ctx: any): string {
+    // ① ORCA_AGENT_SESSION_ID：Orca 给 agent 子进程的 chat id（= `orca bot chats` 里的 chat id）
+    try {
+      const sid = safeStr(process.env && process.env.ORCA_AGENT_SESSION_ID, 200)
+      if (sid) return sid
+    } catch {
+      /* ignore */
+    }
+    // ② ORCA_PANE_KEY = `structured-agent-session-<chatId>:<nonce>`
     try {
       const paneKey = safeStr(process.env && process.env.ORCA_PANE_KEY, 300)
       if (paneKey) {
@@ -461,7 +561,13 @@ export default function (pi: any) {
     try {
       ensureCfg()
       lastCtx = ctx
-      hit = parseMarker(event && event.text, cfg)
+      // 先剥 Orca 注入前缀（banner 块 / 单行 `[Orca: …]`），再按「恰好一行」解析 marker。
+      // 剥不动（形态不完整/非预期）就原样交给 parseMarker → 自然 continue，不额外记日志噪声。
+      const stripped = stripOrcaPrefix(event && event.text)
+      if (stripped.strippedLines > 0) {
+        log({ event: 'prefix_stripped', strippedLines: stripped.strippedLines, strippedLen: stripped.strippedLen })
+      }
+      hit = parseMarker(stripped.text, cfg)
     } catch {
       log({ event: 'parse_error' })
       return { action: 'continue' }
